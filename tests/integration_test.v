@@ -248,15 +248,16 @@ fn test_integration_jetstream_pull_consumer() {
 
 	// Create a test stream
 	stream_name := 'test_pull_${rand.ulid()}'
+	subject := 'test.pull.${stream_name}'
 	js.add_stream(nats.StreamConfig{
 		name:     stream_name
-		subjects: ['test.pull.>${stream_name}']
-	}) or { return }
+		subjects: [subject]
+	})!
+	defer { js.delete_stream(stream_name) or {} }
 
 	// Publish some test messages
-	subject := 'test.pull.${stream_name}'
 	for i := 0; i < 5; i++ {
-		js.publish_string(subject, 'message ${i}') or {}
+		js.publish_string(subject, 'message ${i}')!
 	}
 
 	// Create a pull consumer
@@ -296,35 +297,27 @@ fn test_integration_jetstream_ordered_consumer() {
 
 	// Create a test stream
 	stream_name := 'test_ordered_${rand.ulid()}'
+	subject := 'test.ordered.${stream_name}'
 	js.add_stream(nats.StreamConfig{
 		name:     stream_name
-		subjects: ['test.ordered.>${stream_name}']
-	}) or { return }
+		subjects: [subject]
+	})!
+	defer { js.delete_stream(stream_name) or {} }
 
 	// Publish messages in a specific order
-	subject := 'test.ordered.${stream_name}'
 	for i := 0; i < 3; i++ {
-		js.publish_string(subject, 'ordered_${i}') or {}
+		js.publish_string(subject, 'ordered_${i}')!
 	}
 
-	// Create an ordered consumer
-	consumer_info := js.ordered_consumer_create(stream_name, nats.OrderedConsumerOptions{
+	mut oc := js.ordered_consumer(stream_name, nats.OrderedConsumerOptions{
 		deliver_policy: .all
-	}) or { panic('failed to create ordered consumer: ${err}') }
+	})!
+	defer { oc.close() }
 
-	// Subscribe to the ordered consumer's delivery subject
-	sub := js.subscribe_to_ordered_consumer(consumer_info.config.deliver_subject) or {
-		panic('failed to subscribe: ${err}')
-	}
-	defer { nc.unsubscribe(sub) or {} }
-
-	// Receive messages in order
 	mut received_messages := []string{}
-	for i := 0; i < 3; i++ {
-		msg := nc.next_msg() or { break }
+	for _ in 0 .. 3 {
+		msg := oc.next(2 * time.second) or { break }
 		received_messages << msg.text()
-		// Acknowledge the message
-		msg.ack(mut nc) or {}
 	}
 
 	// Verify we got all messages in order
@@ -334,4 +327,52 @@ fn test_integration_jetstream_ordered_consumer() {
 		actual := received_messages[i]
 		assert actual == expected, 'expected "${expected}", got "${actual}" at index ${i}'
 	}
+}
+
+fn test_integration_jetstream_ordered_consumer_flow_control() {
+	if !integration_enabled() {
+		eprintln('skipping integration test; set ${integration_env}=1 to enable')
+		return
+	}
+
+	mut nc := nats.connect(integration_url())!
+	defer { nc.close() }
+	mut js := nc.jetstream()
+
+	stream_name := 'test_ordered_fc_${rand.ulid()}'
+	subject := 'test.ordered_fc.${stream_name}'
+	js.add_stream(nats.StreamConfig{
+		name:     stream_name
+		subjects: [subject]
+		storage:  'memory'
+	})!
+	defer { js.delete_stream(stream_name) or {} }
+
+	// Enough data (4 MB) for the server to send flow control requests: if they
+	// were not answered, delivery would stall and next() would time out.
+	total := 1000
+	payload := []u8{len: 4096, init: `x`}
+	for i in 0 .. total {
+		js.publish_async(subject, payload, fn (mut c nats.Client, s string, r nats.PublishResult) {})!
+		if i % 100 == 99 {
+			js.publish_async_complete(5 * time.second)!
+		}
+	}
+	js.publish_async_complete(5 * time.second)!
+
+	// Heartbeat every 5s: if flow control requests were not answered, delivery
+	// would stall until a heartbeat, so the read would take >= 5s.
+	mut oc := js.ordered_consumer(stream_name, nats.OrderedConsumerOptions{
+		flow_control_ms: 5000
+	})!
+	defer { oc.close() }
+	sw := time.new_stopwatch()
+	mut count := 0
+	for count < total {
+		oc.next(5 * time.second) or { break }
+		count++
+	}
+	assert count == total, 'expected ${total} messages, got ${count}'
+	assert oc.resets() == 0
+	assert sw.elapsed() < 4 * time.second, 'delivery stalled (${sw.elapsed()}): flow control not answered?'
 }

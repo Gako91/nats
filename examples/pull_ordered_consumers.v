@@ -1,6 +1,7 @@
 module main
 
 import nats
+import time
 
 fn main() {
 	// Connect to NATS server
@@ -72,42 +73,30 @@ fn example_pull_consumer(mut nc nats.Client, mut js nats.JetStream, stream_name 
 fn example_ordered_consumer(mut nc nats.Client, mut js nats.JetStream, stream_name string) {
 	println('Creating ordered consumer...')
 
-	// Create an ordered consumer
-	// Ordered consumers guarantee strict ordering with no duplicates or gaps
-	consumer_info := js.ordered_consumer_create(stream_name, nats.OrderedConsumerOptions{
+	// Ordered consumers deliver the stream in order, with no duplicates or
+	// gaps. Flow control, heartbeats and recovery are handled by next().
+	mut oc := js.ordered_consumer(stream_name, nats.OrderedConsumerOptions{
 		deliver_policy:  .all
 		flow_control_ms: 5000
 	}) or {
 		println('Error creating ordered consumer: ${err}')
 		return
 	}
-	println('Created ordered consumer: ${consumer_info.name}')
-	println('Delivery subject: ${consumer_info.config.deliver_subject}')
+	defer { oc.close() }
+	println('Created ordered consumer: ${oc.name()}')
 
-	// Subscribe to receive ordered messages
-	println('Subscribing to ordered consumer...')
-	sub := js.subscribe_to_ordered_consumer(consumer_info.config.deliver_subject) or {
-		println('Error subscribing: ${err}')
-		return
-	}
-	defer { nc.unsubscribe(sub) or {} }
-
-	// Receive ordered messages
 	println('Receiving ordered messages...')
 	for i := 0; i < 5; i++ {
-		msg := nc.next_msg() or {
-			if err.msg().contains('timeout') {
+		msg := oc.next(2 * time.second) or {
+			if err.msg() == nats.err_timeout {
 				println('Timeout waiting for message')
-				break
+			} else {
+				println('Error receiving message: ${err}')
 			}
-			println('Error receiving message: ${err}')
 			break
 		}
-
+		// No ack: ordered consumers use ack_policy none
 		println('  [${i}] ${msg.subject}: ${msg.text()}')
-
-		// Acknowledge to advance the consumer
-		msg.ack(mut nc) or { println('Error acknowledging: ${err}') }
 	}
 
 	println('Done with ordered consumer!')

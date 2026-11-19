@@ -1,7 +1,6 @@
 module nats
 
 import json2
-import rand
 import time
 
 // DeliverPolicy controls where message delivery starts for a consumer.
@@ -10,8 +9,8 @@ pub enum DeliverPolicy {
 	all
 	// last: deliver only the last message per subject
 	last
-	// new_msgs: deliver only new messages arriving after the consumer is created
-	new_msgs
+	// new: deliver only new messages arriving after the consumer is created
+	new
 	// by_start_sequence: deliver from a specific sequence number (set deliver_start_sequence)
 	by_start_sequence
 	// by_start_time: deliver from a specific point in time (set deliver_start_time)
@@ -79,6 +78,8 @@ pub mut:
 	headers_only bool @[json: 'headers_only'; omitempty]
 	// mem_storage: store consumer state in memory instead of file
 	mem_storage bool @[json: 'mem_storage'; omitempty]
+	// num_replicas: consumer replicas (0 = inherit from stream)
+	num_replicas int @[json: 'num_replicas'; omitempty]
 }
 
 // SequenceInfo holds paired stream and consumer sequence numbers.
@@ -234,13 +235,31 @@ pub:
 	batch int = 10
 	// max_bytes: max bytes to receive (0 = unlimited)
 	max_bytes int
-	// idle_timeout_ms: timeout if no messages arrive (milliseconds)
+	// idle_timeout_ms: how long the pull request stays open on the server
+	// (sent as `expires`); fetch() returns after this time with what it has
 	idle_timeout_ms i64 = 5000
 }
 
-// fetch retrieves a batch of messages from a pull consumer.
-// Blocks until messages arrive, the batch is full, or the timeout expires.
-// Returns array of messages and any errors.
+// extra time to wait for the server's 408 after the pull request expires
+const fetch_expiry_margin = 500 * time.millisecond
+
+// pull_request_json builds the JSON body of a $JS.API.CONSUMER.MSG.NEXT request.
+fn pull_request_json(opts PullFetchOptions) string {
+	mut body := '{"batch":${opts.batch}'
+	if opts.idle_timeout_ms > 0 {
+		body += ',"expires":${opts.idle_timeout_ms * 1_000_000}'
+	}
+	if opts.max_bytes > 0 {
+		body += ',"max_bytes":${opts.max_bytes}'
+	}
+	return body + '}'
+}
+
+// fetch retrieves up to opts.batch messages from a pull consumer.
+// Returns when the batch is full, the server reports no more messages for
+// this request (404/408), or opts.idle_timeout_ms elapses.
+// Server errors (e.g. 409 consumer deleted) are returned in the error list,
+// with the messages received before them.
 pub fn (mut js JetStream) fetch(stream_name string, consumer_name string, opts PullFetchOptions) !([]Msg, []IError) {
 	if stream_name == '' {
 		return error('stream name must not be empty')
@@ -248,56 +267,40 @@ pub fn (mut js JetStream) fetch(stream_name string, consumer_name string, opts P
 	if consumer_name == '' {
 		return error('consumer name must not be empty')
 	}
+	if opts.batch <= 0 {
+		return error('batch must be > 0')
+	}
 
-	// Construct the PULL request subject
 	subject := '${js.prefix}.CONSUMER.MSG.NEXT.${stream_name}.${consumer_name}'
 
-	// Create the pull request with batch size and max_bytes
-	mut pull_request_data := '{"batch":${opts.batch}'
-	if opts.max_bytes > 0 {
-		pull_request_data += ',"max_bytes":${opts.max_bytes}'
-	}
-	if opts.idle_timeout_ms > 0 {
-		// idle_heartbeat in nanoseconds
-		idle_nanos := opts.idle_timeout_ms * 1_000_000
-		pull_request_data += ',"idle_heartbeat":${idle_nanos}'
-	}
-	pull_request_data += '}'
-
-	request_data := pull_request_data.bytes()
-
-	// Subscribe to receive the messages
+	// A dedicated inbox per fetch: the server can still deliver to it after
+	// we return, and those late messages must not reach another request.
+	// No flush needed: the server processes SUB before the following PUB.
 	inbox := new_inbox()
 	sub := js.nc.subscribe(inbox)!
-	js.nc.flush()!
 	defer { js.nc.unsubscribe(sub) or {} }
+	js.nc.publish_with_reply(subject, inbox, pull_request_json(opts).bytes())!
 
-	// Send the pull request with reply subject
-	js.nc.publish_with_reply(subject, inbox, request_data)!
-
-	// Collect messages
 	mut messages := []Msg{}
 	mut errors := []IError{}
+	timeout := if opts.idle_timeout_ms > 0 {
+		opts.idle_timeout_ms * time.millisecond + fetch_expiry_margin
+	} else {
+		js.nc.opts.connect_timeout
+	}
+	deadline := time.now().add(timeout)
+	defer {
+		js.nc.set_read_timeout(js.nc.opts.connect_timeout)
+	}
 
-	// Timeout for the fetch operation
-	timeout := time.now().add(opts.idle_timeout_ms * time.millisecond)
-
-	for {
-		// Check if we've exceeded the timeout
-		if time.now() > timeout {
-			break
-		}
-
-		// Calculate remaining timeout
-		remaining := timeout - time.now()
+	for messages.len < opts.batch {
+		remaining := deadline - time.now()
 		if remaining <= 0 {
 			break
 		}
-
 		js.nc.set_read_timeout(remaining)
 
-		// Get the next message for this pull request only; messages for other
-		// subscriptions are kept for next_msg().
+		// Only messages for this pull request; others are kept for next_msg().
 		msg := js.nc.next_msg_for_sid(sub.sid) or {
 			if !is_timeout_error(err) {
 				errors << err
@@ -305,78 +308,242 @@ pub fn (mut js JetStream) fetch(stream_name string, consumer_name string, opts P
 			break
 		}
 
-		if msg.status == 100 {
-			// Idle heartbeat - continue waiting
-			continue
-		}
-		if msg.status == 404 || msg.status == 408 || msg.status == 409 {
-			// 404 No Messages / 408 Request Timeout / 409 Batch Complete
-			break
-		}
-
-		messages << msg
-		if messages.len >= opts.batch {
-			break
+		match msg.status {
+			0 {
+				messages << msg
+			}
+			100 {
+				// idle heartbeat
+				continue
+			}
+			404, 408 {
+				// 404 No Messages / 408 Request Timeout: normal end of this request
+				break
+			}
+			409 {
+				// MaxBytes reached ends the batch normally; other 409s are errors
+				if !msg.description.contains('MaxBytes') {
+					errors << error('nats: pull request failed: 409 ${msg.description}')
+				}
+				break
+			}
+			else {
+				errors << error('nats: pull request failed: ${msg.status} ${msg.description}')
+				break
+			}
 		}
 	}
-
-	// Reset to default timeout
-	js.nc.set_read_timeout(js.nc.opts.connect_timeout)
 
 	return messages, errors
 }
 
 // ===== Ordered Consumer Support =====
 
-// OrderedConsumerOptions configures settings for ordered consumer creation.
-// Ordered consumers ensure messages are delivered in stream order with no gaps.
+// OrderedConsumerOptions configures an ordered consumer.
 pub struct OrderedConsumerOptions {
 pub:
-	// deliver_policy: where to start (default: all for replay, new_msgs for real-time)
+	// deliver_policy: where to start (default: all for replay, new for real-time)
 	deliver_policy DeliverPolicy = .all
-	// max_ack_pending: max messages in flight (default: 1000)
+	// max_ack_pending: ignored, ordered consumers do not use acks (kept for compatibility)
 	max_ack_pending int = 1000
 	// filter_subject: optional subject filter (default: all subjects)
 	filter_subject string
-	// flow_control_ms: interval for heartbeats to detect stalls (default: 5s)
+	// flow_control_ms: idle heartbeat interval used to detect stalls (default: 5s)
 	flow_control_ms i64 = 5000
 }
 
-// ordered_consumer_create creates an ordered push-based consumer.
-// Ordered consumers guarantee delivery in order with no duplicates or gaps.
-// Messages are delivered push-based to a subscription, not via pull requests.
-// The consumer is ephemeral and auto-deleted when idle.
-// Returns ConsumerInfo with the consumer's server-assigned name.
+// OrderedConsumer delivers a stream's messages strictly in order, without gaps
+// or duplicates. It is an ephemeral push consumer (no acks, in memory) that is
+// transparently recreated from the last received stream sequence whenever a
+// gap is detected (missed message, lost heartbeat, deleted consumer).
+// Create it with JetStream.ordered_consumer() and read with next().
+@[heap]
+pub struct OrderedConsumer {
+mut:
+	js            JetStream
+	stream        string
+	opts          OrderedConsumerOptions
+	sub           Subscription
+	consumer_name string
+	expected_cseq u64 = 1
+	last_sseq     u64
+	resets        int
+	closed        bool
+}
+
+// ordered_consumer creates an ordered consumer on `stream_name`.
+pub fn (mut js JetStream) ordered_consumer(stream_name string, opts OrderedConsumerOptions) !&OrderedConsumer {
+	if stream_name == '' {
+		return error('stream name must not be empty')
+	}
+	mut oc := &OrderedConsumer{
+		js:     js
+		stream: stream_name
+		opts:   opts
+	}
+	oc.create()!
+	return oc
+}
+
+// name returns the server name of the current underlying consumer
+// (it changes after a reset).
+pub fn (oc &OrderedConsumer) name() string {
+	return oc.consumer_name
+}
+
+// resets returns how many times the consumer was recreated after a gap.
+pub fn (oc &OrderedConsumer) resets() int {
+	return oc.resets
+}
+
+// next returns the next message of the stream, in order. Flow control and
+// heartbeats are handled internally. Returns err_timeout if no message arrives
+// within `timeout`. Messages for other subscriptions are kept for next_msg().
+pub fn (mut oc OrderedConsumer) next(timeout time.Duration) !Msg {
+	if oc.closed {
+		return error('nats: ordered consumer is closed')
+	}
+	mut nc := oc.js.nc
+	deadline := time.now().add(timeout)
+	defer {
+		nc.set_read_timeout(nc.opts.connect_timeout)
+	}
+	for {
+		remaining := deadline - time.now()
+		if remaining <= 0 {
+			return error(err_timeout)
+		}
+		nc.set_read_timeout(remaining)
+		msg := nc.next_msg_for_sid(oc.sub.sid) or {
+			if is_timeout_error(err) {
+				return error(err_timeout)
+			}
+			return err
+		}
+
+		if msg.status == 100 {
+			// Flow control request: the server waits for an empty reply
+			if msg.reply != '' {
+				nc.publish(msg.reply, []u8{})!
+			}
+			if stalled := msg.headers['Nats-Consumer-Stalled'] {
+				nc.publish(stalled, []u8{})!
+			}
+			// Idle heartbeat carries the last consumer sequence sent
+			if last := msg.headers['Nats-Last-Consumer'] {
+				if last.u64() != oc.expected_cseq - 1 {
+					oc.reset()!
+				}
+			}
+			continue
+		}
+		if msg.status != 0 {
+			// e.g. 409 Consumer Deleted: recreate from where we are
+			oc.reset()!
+			continue
+		}
+
+		sseq, cseq := parse_js_ack_reply(msg.reply)!
+		if cseq != oc.expected_cseq {
+			oc.reset()!
+			continue
+		}
+		oc.expected_cseq++
+		oc.last_sseq = sseq
+		return msg
+	}
+	return error(err_timeout)
+}
+
+// close stops the subscription and deletes the server-side consumer.
+pub fn (mut oc OrderedConsumer) close() {
+	if oc.closed {
+		return
+	}
+	oc.closed = true
+	oc.destroy()
+}
+
+fn (mut oc OrderedConsumer) create() ! {
+	mut nc := oc.js.nc
+	// Subscribe before creating the consumer so no message is missed.
+	sub := nc.subscribe(new_inbox())!
+	mut cfg := ConsumerConfig{
+		deliver_subject: sub.subject
+		deliver_policy:  oc.opts.deliver_policy
+		ack_policy:      .none
+		max_deliver:     1
+		filter_subject:  oc.opts.filter_subject
+		flow_control:    true
+		idle_heartbeat:  oc.opts.flow_control_ms * 1_000_000
+		mem_storage:     true
+		num_replicas:    1
+	}
+	if oc.last_sseq > 0 {
+		cfg.deliver_policy = .by_start_sequence
+		cfg.deliver_start_sequence = oc.last_sseq + 1
+	}
+	info := oc.js.add_consumer(oc.stream, cfg) or {
+		nc.unsubscribe(sub) or {}
+		return err
+	}
+	oc.sub = sub
+	oc.consumer_name = info.name
+	oc.expected_cseq = 1
+}
+
+fn (mut oc OrderedConsumer) destroy() {
+	mut nc := oc.js.nc
+	nc.unsubscribe(oc.sub) or {}
+	if oc.consumer_name != '' {
+		oc.js.delete_consumer(oc.stream, oc.consumer_name) or {}
+		oc.consumer_name = ''
+	}
+}
+
+fn (mut oc OrderedConsumer) reset() ! {
+	oc.resets++
+	oc.destroy()
+	oc.create()!
+}
+
+// parse_js_ack_reply extracts (stream_seq, consumer_seq) from a JetStream
+// message reply subject. Supports both formats:
+//   v1: $JS.ACK.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<ts>.<pending>
+//   v2: $JS.ACK.<domain>.<account>.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<ts>.<pending>[.<token>]
+fn parse_js_ack_reply(reply string) !(u64, u64) {
+	tokens := reply.split('.')
+	if tokens.len < 9 || tokens[0] != '\$JS' || tokens[1] != 'ACK' {
+		return error('nats: not a JetStream message reply: ${reply}')
+	}
+	offset := if tokens.len == 9 { 2 } else { 4 }
+	if tokens.len < offset + 7 {
+		return error('nats: invalid JetStream reply: ${reply}')
+	}
+	return tokens[offset + 3].u64(), tokens[offset + 4].u64()
+}
+
+// ordered_consumer_create creates an ephemeral push consumer.
+// Deprecated: it does not detect gaps nor answer flow control, and messages
+// sent before subscribe_to_ordered_consumer() may be lost.
+@[deprecated: 'use js.ordered_consumer() and OrderedConsumer.next() instead']
 pub fn (mut js JetStream) ordered_consumer_create(stream_name string, opts OrderedConsumerOptions) !ConsumerInfo {
 	if stream_name == '' {
 		return error('stream name must not be empty')
 	}
-
-	// Ordered consumers use a special deliver group to ensure ordering
-	// Generate a unique subject for this ordered consumer
-	ordered_subject := '_ordered.${stream_name}.${rand.ulid()}'
-
-	mut cfg := ConsumerConfig{
-		// Ordered consumers are always ephemeral
-		durable_name:    ''
-		deliver_subject: ordered_subject
-		ack_policy:      .explicit
+	cfg := ConsumerConfig{
+		deliver_subject: new_inbox()
+		ack_policy:      .none
+		max_deliver:     1
 		deliver_policy:  opts.deliver_policy
-		max_ack_pending: opts.max_ack_pending
 		filter_subject:  opts.filter_subject
-		// Enable flow control with idle heartbeats
-		flow_control:    true
-		idle_heartbeat:  opts.flow_control_ms * 1_000_000 // Convert to nanoseconds
-		// These headers are set by NATS but important for ordering
-		headers_only:    false
+		mem_storage:     true
 	}
-
 	return js.add_consumer(stream_name, cfg)
 }
 
-// subscribe_to_ordered_consumer subscribes to receive messages from an ordered consumer.
-// The consumer must already be created with ordered_consumer_create().
-// This subscribes to the consumer's delivery subject.
+// subscribe_to_ordered_consumer subscribes to a consumer's delivery subject.
+@[deprecated: 'use js.ordered_consumer() and OrderedConsumer.next() instead']
 pub fn (mut js JetStream) subscribe_to_ordered_consumer(deliver_subject string) !Subscription {
 	if deliver_subject == '' {
 		return error('deliver_subject must not be empty')

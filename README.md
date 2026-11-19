@@ -354,17 +354,23 @@ See `examples/async_publish.v`:
 ```v
 mut js := nc.jetstream()
 
-async_callback := fn [mut received] (mut c nats.Client, subject string, result nats.PublishResult) {
+async_callback := fn (mut c nats.Client, subject string, result nats.PublishResult) {
 	if result.error_msg != '' {
 		eprintln('publish error: ${result.error_msg}')
 	} else {
 		println('ack: seq=${result.ack.seq}, stream=${result.ack.stream}')
-		received++
 	}
 }
 
 js.publish_string_async('events.user.created', 'user data', async_callback)!
+
+// The client has no background reader: callbacks run when the connection is
+// read (next_msg(), flush() or publish_async_complete()).
+js.publish_async_complete(5 * time.second)!
 ```
+
+Closures capture copies of variables in V: to count ACKs from a callback, use
+a heap struct (`mut stats := &Stats{}` captured as `[mut stats]`).
 
 ### Pull Consumers
 
@@ -376,25 +382,36 @@ consumer_info := js.pull_consumer_create('EVENTS', nats.PullConsumerOptions{
 	filter_subject: 'events.user.>'
 })!
 
+// Returns when 10 messages are received, the stream has no more messages
+// for this request, or after 5s. Server errors are listed in `errors`.
 messages, errors := js.fetch('EVENTS', consumer_info.name, nats.PullFetchOptions{
 	batch: 10
 	idle_timeout_ms: 5000
 })!
+for msg in messages {
+	msg.ack(mut nc)!
+}
 ```
 
 ### Ordered Consumers
 
 See `examples/pull_ordered_consumers.v`:
 
+Messages are delivered strictly in stream order, without gaps or duplicates.
+Flow control and heartbeats are handled internally, and the consumer is
+recreated from the last received sequence if a gap is detected. No ack needed.
+
 ```v
-consumer_info := js.ordered_consumer_create('EVENTS', nats.OrderedConsumerOptions{
+mut oc := js.ordered_consumer('EVENTS', nats.OrderedConsumerOptions{
 	deliver_policy: .all
 	filter_subject: 'events.>'
 })!
+defer { oc.close() }
 
-sub := js.subscribe_to_ordered_consumer(consumer_info.config.deliver_subject)!
-msg := nc.next_msg()!
-msg.ack(mut nc)!
+for {
+	msg := oc.next(5 * time.second) or { break } // nats.err_timeout when idle
+	println(msg.text())
+}
 ```
 
 ## Development

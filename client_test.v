@@ -298,3 +298,92 @@ fn test_should_reconnect() {
 	nc.opts.allow_reconnect = false
 	assert !nc.should_reconnect(none)
 }
+
+fn js_msg(sid string, cseq u64, sseq u64, data string) string {
+	reply := '\$JS.ACK.S.C.1.${sseq}.${cseq}.1700000000000000000.0'
+	return 'MSG orders ${sid} ${reply} ${data.len}\r\n${data}\r\n'
+}
+
+fn api_reply(n int, json string) string {
+	return 'MSG _INBOX.t.${n} 2 ${json.len}\r\n${json}\r\n'
+}
+
+fn test_parse_js_ack_reply() {
+	s1, c1 := parse_js_ack_reply('\$JS.ACK.ORDERS.C1.1.42.7.1700000000000000000.3')!
+	assert s1 == 42 && c1 == 7
+	s2, c2 := parse_js_ack_reply('\$JS.ACK.hub.ACC.ORDERS.C1.1.43.8.1700000000000000000.3.tok')!
+	assert s2 == 43 && c2 == 8
+	parse_js_ack_reply('_INBOX.abc') or { return }
+	assert false
+}
+
+fn test_ordered_consumer_flow_control_and_gap_reset() {
+	fc := 'NATS/1.0 100 FlowControl Request\r\n\r\n'
+	// sid 1 = first delivery inbox, sid 2 = shared response inbox,
+	// sid 3 = delivery inbox after the reset
+	script := api_reply(1, '{"stream_name":"S","name":"C1"}') + js_msg('1', 1, 10, 'a') +
+		'HMSG orders 1 \$JS.FC.S.xyz ${fc.len} ${fc.len}\r\n${fc}\r\n' + js_msg('1', 3, 12, 'c') + // gap: cseq 2 missing
+	api_reply(2, '{"success":true}') + api_reply(3, '{"stream_name":"S","name":"C2"}') +
+		js_msg('3', 1, 11, 'b') + js_msg('3', 2, 12, 'c')
+	mut nc := mock_client(script)
+	mut js := nc.jetstream()
+	mut oc := js.ordered_consumer('S', OrderedConsumerOptions{})!
+	assert oc.name() == 'C1'
+
+	mut got := []string{}
+	for _ in 0 .. 3 {
+		got << oc.next(time.second)!.text()
+	}
+	assert got == ['a', 'b', 'c']
+	assert oc.resets() == 1
+	assert oc.name() == 'C2'
+
+	out := sent(nc)
+	assert out.contains('PUB \$JS.FC.S.xyz 0\r\n')
+	assert out.contains('"ack_policy":"none"')
+	assert out.contains('UNSUB 1\r\n')
+	assert out.contains('CONSUMER.DELETE.S.C1')
+	assert out.contains('"deliver_policy":"by_start_sequence"')
+	assert out.contains('"opt_start_seq":11')
+}
+
+fn test_ordered_consumer_heartbeat_detects_gap() {
+	hb := 'NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 2\r\nNats-Last-Stream: 2\r\n\r\n'
+	script := api_reply(1, '{"stream_name":"S","name":"C1"}') + js_msg('1', 1, 1, 'a') +
+		'HMSG _INBOX.hb 1 ${hb.len} ${hb.len}\r\n${hb}\r\n' + api_reply(2, '{"success":true}') +
+		api_reply(3, '{"stream_name":"S","name":"C2"}') + js_msg('3', 1, 2, 'b')
+	mut nc := mock_client(script)
+	mut js := nc.jetstream()
+	mut oc := js.ordered_consumer('S', OrderedConsumerOptions{})!
+	assert oc.next(time.second)!.text() == 'a'
+	// heartbeat says 2 messages were sent but only 1 was received: reset
+	assert oc.next(time.second)!.text() == 'b'
+	assert oc.resets() == 1
+	assert sent(nc).contains('"opt_start_seq":2')
+}
+
+fn test_ordered_consumer_timeout() {
+	mut nc := mock_client(api_reply(1, '{"stream_name":"S","name":"C1"}'))
+	mut js := nc.jetstream()
+	mut oc := js.ordered_consumer('S', OrderedConsumerOptions{})!
+	oc.next(20 * time.millisecond) or {
+		assert err.msg() == err_timeout
+		return
+	}
+	assert false
+}
+
+fn test_pull_request_json() {
+	assert pull_request_json(PullFetchOptions{ batch: 5, idle_timeout_ms: 2000 }) == '{"batch":5,"expires":2000000000}'
+	assert pull_request_json(PullFetchOptions{ batch: 1, idle_timeout_ms: 0, max_bytes: 64 }) == '{"batch":1,"max_bytes":64}'
+}
+
+fn test_fetch_reports_server_errors_instead_of_messages() {
+	hdr := 'NATS/1.0 400 Bad Request\r\n\r\n'
+	mut nc := mock_client('HMSG _INBOX.x 1 ${hdr.len} ${hdr.len}\r\n${hdr}\r\n')
+	mut js := nc.jetstream()
+	msgs, errs := js.fetch('ORDERS', 'worker', PullFetchOptions{ batch: 5 })!
+	assert msgs.len == 0
+	assert errs.len == 1
+	assert errs[0].msg().contains('400 Bad Request')
+}

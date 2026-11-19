@@ -3,6 +3,7 @@ module nats
 pub const err_connection_closed = 'nats: connection closed'
 pub const err_no_responders = 'nats: no responders available for request'
 pub const err_request_timeout = 'nats: request timed out'
+pub const err_timeout = 'nats: timeout'
 
 fn err_max_payload(payload_size int, max_payload int) string {
 	return 'nats: payload size ${payload_size} exceeds server max_payload ${max_payload}'

@@ -18,10 +18,12 @@
    - Flexible pull request customization (max_bytes, idle_heartbeat)
 
 3. **Ordered Consumers** — Strict ordering guarantee
-   - `ordered_consumer_create()` for guaranteed message ordering
+   - `js.ordered_consumer()` + `OrderedConsumer.next()` for guaranteed message ordering
+   - Gap detection (consumer sequence + idle heartbeats) with automatic recreation from the last stream sequence
+   - Flow control requests answered automatically
    - No duplicates, no gaps, strict sequence delivery
    - Flow control with idle heartbeats
-   - `subscribe_to_ordered_consumer()` integration
+   - `ordered_consumer_create()` / `subscribe_to_ordered_consumer()` deprecated
 
 ### Examples & Tests
 
@@ -72,7 +74,7 @@
 - [x] durable consumers
 - [x] ack/nak
 - [x] pull consumers — ✅ NEW: pull_consumer_create() + fetch() batch retrieval
-- [x] ordered consumers — ✅ NEW: ordered_consumer_create() + strict ordering guarantee
+- [x] ordered consumers — ✅ js.ordered_consumer(): gap detection, auto-reset, flow control
 
 ## Phase 5 — JetStream advanced
 
