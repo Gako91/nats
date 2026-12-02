@@ -5,27 +5,34 @@ import time
 
 // request sends a message and waits for a response (request-reply pattern).
 // Replies come back on a shared response inbox, so a request costs a single
-// round trip (no per-request SUB/flush/UNSUB).
-// Returns error if no responder answers within the timeout or if no responder exists.
-// Common timeout values: 1*time.second for quick responses, 5*time.second for slower services.
+// round trip (no per-request SUB/flush/UNSUB). Safe to call from several
+// threads at once.
+// Returns err_request_timeout if no reply arrives in time, err_no_responders
+// if no service listens on `subject`.
 pub fn (mut nc Client) request(subject string, data []u8, timeout time.Duration) !Msg {
 	reply := nc.new_resp_subject()!
-	nc.publish_with_reply(subject, reply, data)!
-	nc.set_read_timeout(timeout)
+	waiter := chan Msg{cap: 1}
+	nc.mu.lock()
+	nc.resp_waiters[reply] = waiter
+	nc.mu.unlock()
 	defer {
-		nc.set_read_timeout(nc.opts.connect_timeout)
+		nc.mu.lock()
+		nc.resp_waiters.delete(reply)
+		nc.mu.unlock()
 	}
-	// Messages for other subscriptions arriving meanwhile are kept for next_msg().
-	msg := nc.next_resp_msg(reply) or {
-		if is_timeout_error(err) {
+	nc.publish_with_reply(subject, reply, data)!
+	select {
+		msg := <-waiter {
+			if msg.is_no_responders() {
+				return error(err_no_responders)
+			}
+			return msg
+		}
+		timeout {
 			return error(err_request_timeout)
 		}
-		return err
 	}
-	if msg.is_no_responders() {
-		return error(err_no_responders)
-	}
-	return msg
+	return error(err_request_timeout)
 }
 
 // request_string sends a string request and waits for a response.
@@ -42,31 +49,26 @@ pub fn new_inbox() string {
 // subscribing to `<prefix>*` the first time. The subscription is part of
 // nc.subs, so it is restored automatically after a reconnect.
 fn (mut nc Client) new_resp_subject() !string {
+	nc.resp_mu.lock()
+	defer {
+		nc.resp_mu.unlock()
+	}
+	nc.mu.lock()
 	if nc.resp_prefix == '' {
 		nc.resp_prefix = '${new_inbox()}.'
 	}
-	if nc.resp_sid == '' || nc.resp_sid !in nc.subs {
-		sub := nc.subscribe('${nc.resp_prefix}*')!
+	has_sub := nc.resp_sid != '' && nc.resp_sid in nc.subs
+	prefix := nc.resp_prefix
+	nc.mu.unlock()
+	if !has_sub {
+		sub := nc.subscribe_private('${prefix}*')!
+		nc.mu.lock()
 		nc.resp_sid = sub.sid
+		nc.mu.unlock()
 	}
+	nc.mu.lock()
 	nc.resp_seq++
-	return '${nc.resp_prefix}${nc.resp_seq}'
-}
-
-// next_resp_msg waits for the reply sent to `reply` on the shared inbox.
-// Messages for other subscriptions received meanwhile are buffered in
-// pending_msgs; stale replies on the shared inbox are dropped.
-fn (mut nc Client) next_resp_msg(reply string) !Msg {
-	nc.resp_waiting = reply
-	defer {
-		nc.resp_waiting = ''
-	}
-	for {
-		msg := nc.read_next_msg()!
-		if msg.sid == nc.resp_sid && msg.subject == reply {
-			return msg
-		}
-		nc.pending_msgs << msg
-	}
-	return error(err_connection_closed)
+	seq := nc.resp_seq
+	nc.mu.unlock()
+	return '${prefix}${seq}'
 }

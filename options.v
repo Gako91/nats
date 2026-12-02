@@ -54,6 +54,18 @@ pub mut:
 	reconnect_time_wait time.Duration = 2 * time.second
 	// publish_async_timeout: timeout for async JetStream publish ACK (default: 5s)
 	publish_async_timeout time.Duration = 5 * time.second
+	// ping_interval: how often the client sends PING to detect a dead connection (default: 2min)
+	ping_interval time.Duration = 2 * time.minute
+	// max_pings_out: unanswered PINGs before the connection is considered stale (default: 2)
+	max_pings_out int = 2
+	// max_pending_msgs: received messages buffered per queue before new ones
+	// are dropped as a slow consumer (default: 65536)
+	max_pending_msgs int = default_max_pending_msgs
+	// max_outbound_bytes: outbound buffer size; publish() fails beyond it,
+	// e.g. while reconnecting (default: 64MB)
+	max_outbound_bytes int = 64 * 1024 * 1024
+	// flush_timeout: how long flush() waits for the server's PONG (default: 10s)
+	flush_timeout time.Duration = 10 * time.second
 	// Callbacks for connection state changes
 	// on_disconnect: called when connection is lost
 	on_disconnect ?ConnCallback

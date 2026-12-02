@@ -4,7 +4,7 @@ import json2
 import time
 
 // subscribe creates a subscription to a subject.
-// Returns a Subscription which you can pass to next_msg() or unsubscribe().
+// Messages are read with nc.next_msg() (any subscription) or sub.next_msg(timeout).
 // Subject patterns: 'order.create' (exact), 'order.>' (all subjects under order), 'order.*' (one level).
 pub fn (mut nc Client) subscribe(subject string) !Subscription {
 	return nc.queue_subscribe(subject, '')
@@ -15,190 +15,145 @@ pub fn (mut nc Client) subscribe(subject string) !Subscription {
 // (each message goes to one random subscriber). Use this for worker pools or load distribution.
 // Pass empty string for queue to create a regular (non-queue) subscription.
 pub fn (mut nc Client) queue_subscribe(subject string, queue string) !Subscription {
+	return nc.add_subscription(subject, queue, false)
+}
+
+// subscribe_private creates a subscription with its own message queue: its
+// messages are never returned by nc.next_msg(), only by sub.next_msg().
+// Used internally by fetch(), ordered consumers and the response inbox.
+fn (mut nc Client) subscribe_private(subject string) !Subscription {
+	return nc.add_subscription(subject, '', true)
+}
+
+fn (mut nc Client) add_subscription(subject string, queue string, private bool) !Subscription {
 	validate_subject(subject)!
 	if queue.contains(' ') {
 		return error('queue group must not contain spaces')
 	}
+	nc.mu.lock()
+	if nc.state == .closing || nc.state == .closed {
+		nc.mu.unlock()
+		return error(err_connection_closed)
+	}
 	sid := nc.next_sid.str()
 	nc.next_sid++
-	if queue == '' {
-		nc.write('SUB ${subject} ${sid}${crlf}')!
-	} else {
-		nc.write('SUB ${subject} ${queue} ${sid}${crlf}')!
-	}
 	sub := Subscription{
 		subject: subject
 		queue:   queue
 		sid:     sid
+		nc:      nc
+		q:       if private { new_msg_queue(nc.opts.max_pending_msgs) } else { unsafe { nil } }
 	}
+	// Registered before the SUB is sent, so the reader can route the first message.
 	nc.subs[sid] = sub
+	nc.mu.unlock()
+	nc.send(sub_line(sub).bytes()) or {
+		nc.mu.lock()
+		nc.subs.delete(sid)
+		nc.mu.unlock()
+		return err
+	}
 	return sub
 }
 
 // unsubscribe stops listening on a subscription.
-// After unsubscribe, no new messages for this subject will be received.
 // Messages already buffered for this subscription are discarded.
 pub fn (mut nc Client) unsubscribe(sub Subscription) ! {
+	nc.mu.lock()
 	nc.subs.delete(sub.sid)
-	nc.pending_msgs = nc.pending_msgs.filter(it.sid != sub.sid)
-	nc.write('UNSUB ${sub.sid}${crlf}')!
-	return
-}
-
-// next_msg waits for and returns the next message on any active subscription.
-// This call blocks until a message arrives or the read timeout is exceeded.
-// Also processes async JetStream publish acknowledgments (routes to callbacks).
-// Returns error if no messages available within the timeout, or if connection is closed.
-pub fn (mut nc Client) next_msg() !Msg {
-	if nc.pending_msgs.len > 0 {
-		msg := nc.pending_msgs[0]
-		nc.pending_msgs.delete(0)
-		return msg
-	}
-	return nc.read_next_msg()
-}
-
-// next_msg_for_sid returns the next message for one subscription only.
-// Messages for other subscriptions received meanwhile are buffered in
-// pending_msgs (in order) so a later next_msg() still returns them.
-fn (mut nc Client) next_msg_for_sid(sid string) !Msg {
-	for i, msg in nc.pending_msgs {
-		if msg.sid == sid {
-			nc.pending_msgs.delete(i)
-			return msg
-		}
-	}
-	for {
-		msg := nc.read_next_msg()!
-		if msg.sid == sid {
-			return msg
-		}
-		nc.pending_msgs << msg
-	}
-	return error(err_connection_closed)
-}
-
-// read_next_msg reads protocol frames from the socket until a message for an
-// active subscription arrives. It ignores pending_msgs.
-fn (mut nc Client) read_next_msg() !Msg {
-	for {
-		msg, ok := nc.read_frame()!
-		if ok {
-			return msg
-		}
-	}
-	return error(err_connection_closed)
-}
-
-// read_frame reads and handles one protocol frame. It returns (msg, true) when
-// the frame is a message to hand to the caller, (Msg{}, false) otherwise
-// (PING/PONG/INFO, async publish ACK, stale or unsubscribed message).
-fn (mut nc Client) read_frame() !(Msg, bool) {
-	line := nc.read_line()!
-	if line == '' {
-		return Msg{}, false
-	}
-	frame := parse_protocol_line(line)
-	match frame.op {
-		.ping {
-			nc.write('PONG${crlf}')!
-		}
-		.pong, .ok {}
-		.err {
-			return error(frame.raw)
-		}
-		.info {
-			nc.parse_info(frame.payload) or {}
-		}
-		.msg, .hmsg {
-			return nc.route_msg_frame(frame)!
-		}
-		.unknown {
-			return error('unexpected NATS protocol line: ${frame.raw}')
-		}
-	}
-	return Msg{}, false
-}
-
-// route_msg_frame parses a MSG/HMSG frame and decides where it goes. Returns
-// (msg, true) if the message must be delivered to the caller.
-fn (mut nc Client) route_msg_frame(frame ProtocolLine) !(Msg, bool) {
-	msg := if frame.op == .msg {
-		nc.parse_msg(frame.raw)!
+	nc.mu.unlock()
+	if sub.q != unsafe { nil } {
+		mut q := sub.q
+		q.close()
 	} else {
-		nc.parse_hmsg(frame.raw)!
+		nc.msgs.remove_sid(sub.sid)
 	}
-	if nc.resp_sid != '' && msg.sid == nc.resp_sid {
-		// Shared response inbox: either an async publish ACK, the reply
-		// request() is waiting for, or a stale reply (timed out) to drop.
-		if nc.handle_async_publish_ack(msg) {
-			return Msg{}, false
-		}
-		return msg, msg.subject == nc.resp_waiting
-	}
-	if nc.pending_publishes.len > 0 {
-		nc.cleanup_expired_publishes()
-	}
-	// Drop messages still in flight for a subscription that was
-	// already removed (e.g. a late reply after a request timeout).
-	return msg, msg.sid in nc.subs
+	nc.send('UNSUB ${sub.sid}${crlf}'.bytes())!
 }
 
-// handle_async_publish_ack routes a reply on the shared inbox to its pending
-// async publish. Returns true if the message was an ACK (callback invoked),
-// false otherwise.
-fn (mut nc Client) handle_async_publish_ack(msg Msg) bool {
-	pending := nc.pending_publishes[msg.subject] or { return false }
-	nc.pending_publishes.delete(msg.subject)
+// next_msg waits for the next message of any subscription created with
+// subscribe() / queue_subscribe(). Blocks until a message arrives; returns
+// err_connection_closed once the client is closed and no message is left.
+// Use next_msg_timeout() to bound the wait.
+pub fn (mut nc Client) next_msg() !Msg {
+	return nc.msgs.pop('', -1)
+}
 
-	callback := pending.callback or { return true }
+// next_msg_timeout is next_msg() with a timeout: returns err_timeout if no
+// message arrives within `timeout`.
+pub fn (mut nc Client) next_msg_timeout(timeout time.Duration) !Msg {
+	return nc.msgs.pop('', timeout)
+}
+
+// next_msg waits up to `timeout` for the next message of this subscription.
+// Returns err_timeout if none arrives, err_connection_closed after close().
+pub fn (sub Subscription) next_msg(timeout time.Duration) !Msg {
+	if sub.q != unsafe { nil } {
+		mut q := sub.q
+		return q.pop('', timeout)
+	}
+	if sub.nc == unsafe { nil } {
+		return error('nats: subscription is not attached to a client')
+	}
+	mut q := sub.nc.msgs
+	return q.pop(sub.sid, timeout)
+}
+
+// ack_result turns the reply to an async publish into a PublishResult.
+fn ack_result(subject string, msg Msg) PublishResult {
 	if msg.is_no_responders() {
-		callback(mut nc, pending.subject, PublishResult{
-			error_msg: 'JetStream publish error: no stream matches subject ${pending.subject}'
-		})
-		return true
+		return PublishResult{
+			error_msg: 'JetStream publish error: no stream matches subject ${subject}'
+		}
 	}
 	decoded := json2.decode[PubAck](msg.text()) or {
-		callback(mut nc, pending.subject, PublishResult{
+		return PublishResult{
 			error_msg: 'JetStream publish error: invalid ACK: ${err}'
-		})
-		return true
+		}
 	}
 	if decoded.error.code != 0 || decoded.error.err_code != 0 || decoded.error.description != '' {
-		callback(mut nc, pending.subject, PublishResult{
+		return PublishResult{
 			error_msg: 'JetStream publish error: ${decoded.error.description}'
-		})
-	} else {
-		callback(mut nc, pending.subject, PublishResult{
-			ack: decoded
-		})
+		}
 	}
-	return true
+	return PublishResult{
+		ack: decoded
+	}
 }
 
-// cleanup_expired_publishes removes pending publishes that have exceeded their timeout.
-// Called from read_next_msg() whenever publishes are pending, to prevent leaks.
-fn (mut nc Client) cleanup_expired_publishes() {
-	mut expired := []string{}
+// queue_ack schedules the callback of an async publish on the dispatch
+// thread. The pending entry is removed after the callback ran, so
+// publish_async_complete() returns only once callbacks are done.
+fn (mut nc Client) queue_ack(pending PendingPublish, reply string, result PublishResult) {
+	nc.dispatcher.push(Job{
+		kind:    .publish_ack
+		ack_cb:  pending.callback
+		subject: pending.subject
+		result:  result
+		reply:   reply
+	})
+}
 
+// expire_publishes fails async publishes whose ACK did not arrive in time.
+// Called by the timer thread.
+fn (mut nc Client) expire_publishes() {
+	mut expired := map[string]PendingPublish{}
+	nc.mu.lock()
 	for reply, pending in nc.pending_publishes {
-		elapsed := time.since(pending.created_at)
-		timeout_duration := pending.timeout_ms * time.millisecond
-		if elapsed > timeout_duration {
-			expired << reply
+		if !pending.done && time.since(pending.created_at) > pending.timeout_ms * time.millisecond {
+			expired[reply] = pending
 		}
 	}
-
-	for reply in expired {
-		if pending := nc.pending_publishes[reply] {
-			if callback := pending.callback {
-				result := PublishResult{
-					ack:       PubAck{}
-					error_msg: 'JetStream publish timeout: no ACK received within ${pending.timeout_ms}ms'
-				}
-				callback(mut nc, pending.subject, result)
-			}
+	for reply, pending in expired {
+		nc.pending_publishes[reply] = PendingPublish{
+			...pending
+			done: true
 		}
-		nc.pending_publishes.delete(reply)
+	}
+	nc.mu.unlock()
+	for reply, pending in expired {
+		nc.queue_ack(pending, reply, PublishResult{
+			error_msg: 'JetStream publish timeout: no ACK received within ${pending.timeout_ms}ms'
+		})
 	}
 }
