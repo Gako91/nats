@@ -1,77 +1,310 @@
 module nats
 
-import net
+import sync
 import time
 
-// MockConn is a scripted net.Connection: read() serves `rx`, then fails with
-// a timeout error; write() records everything sent by the client.
-struct MockConn {
+// ===== Fake server =====
+
+// MockHandler gets each command the client sends (protocol line + payload)
+// and returns the bytes the fake server answers with.
+type MockHandler = fn (line string, payload string) string
+
+// MockTransport is a fake NATS server behind the Transport interface.
+// It answers PING with PONG (unless no_pong) and passes every command to
+// `handler`. read() blocks up to 20ms, like a socket with a read timeout.
+@[heap]
+struct MockTransport {
 mut:
-	rx     []u8
-	offset int
-	tx     []u8
+	mu      sync.Mutex
+	rx      []u8
+	tx      []u8
+	shut    bool
+	closed  bool
+	no_pong bool
+	handler ?MockHandler
 }
 
-fn (c MockConn) addr() !net.Addr {
-	return error('mock')
-}
-
-fn (c MockConn) peer_addr() !net.Addr {
-	return error('mock')
-}
-
-fn (mut c MockConn) read(mut buf []u8) !int {
-	if c.offset >= c.rx.len {
-		return error('net: op timed out')
-	}
-	n := copy(mut buf, c.rx[c.offset..])
-	c.offset += n
-	return n
-}
-
-fn (mut c MockConn) write(data []u8) !int {
-	c.tx << data
-	return data.len
-}
-
-fn (mut c MockConn) close() ! {}
-
-fn mock_client(rx string) &Client {
-	mut nc := &Client{
-		conn:   &MockConn{
-			rx: rx.bytes()
+fn (mut m MockTransport) read(mut buf []u8) !int {
+	deadline := time.now().add(20 * time.millisecond)
+	for {
+		m.mu.lock()
+		if m.rx.len > 0 {
+			n := copy(mut buf, m.rx)
+			m.rx = m.rx[n..].clone()
+			m.mu.unlock()
+			return n
 		}
-		rx_buf: []u8{len: 16384}
+		shut := m.shut
+		m.mu.unlock()
+		if shut {
+			return error('mock: connection shut down')
+		}
+		if time.now() > deadline {
+			return error('net: op timed out')
+		}
+		time.sleep(time.millisecond)
 	}
-	nc.opts.allow_reconnect = false
-	nc.connected = true
-	nc.resp_prefix = '_INBOX.t.'
-	return nc
+	return 0
 }
 
-fn sent(nc &Client) string {
-	conn := nc.conn
-	if conn is MockConn {
-		return conn.tx.bytestr()
+fn (mut m MockTransport) write(data []u8) ! {
+	m.mu.lock()
+	m.tx << data
+	no_pong := m.no_pong
+	m.mu.unlock()
+	mut reply := ''
+	mut i := 0
+	text := data.bytestr()
+	for i < text.len {
+		end := text.index_after('\r\n', i) or { break }
+		line := text[i..end]
+		i = end + 2
+		mut payload := ''
+		if line.starts_with('PUB ') || line.starts_with('HPUB ') {
+			n := line.all_after_last(' ').int()
+			payload = text[i..i + n]
+			i += n + 2
+		}
+		if line == 'PING' && !no_pong {
+			reply += 'PONG\r\n'
+		}
+		if h := m.handler {
+			reply += h(line, payload)
+		}
 	}
-	return ''
+	if reply != '' {
+		m.push(reply)
+	}
 }
+
+fn (mut m MockTransport) set_read_timeout(_ time.Duration) {}
+
+fn (mut m MockTransport) shutdown() {
+	m.mu.lock()
+	m.shut = true
+	m.mu.unlock()
+}
+
+fn (mut m MockTransport) close() {
+	m.mu.lock()
+	m.closed = true
+	m.mu.unlock()
+}
+
+// push makes the fake server send `data` to the client.
+fn (mut m MockTransport) push(data string) {
+	m.mu.lock()
+	m.rx << data.bytes()
+	m.mu.unlock()
+}
+
+fn (mut m MockTransport) sent() string {
+	m.mu.lock()
+	s := m.tx.bytestr()
+	m.mu.unlock()
+	return s
+}
+
+// wait_sent waits until the client has written `needle`.
+fn (mut m MockTransport) wait_sent(needle string) bool {
+	deadline := time.now().add(2 * time.second)
+	for time.now() < deadline {
+		if m.sent().contains(needle) {
+			return true
+		}
+		time.sleep(2 * time.millisecond)
+	}
+	return false
+}
+
+// mock_client returns a connected client (background threads running) wired
+// to a fake server. The shared response inbox prefix is fixed: replies go to
+// _INBOX.t.1, _INBOX.t.2, ...
+fn mock_client_opts(opts Options, handler ?MockHandler) (&Client, &MockTransport) {
+	mut o := opts
+	o.allow_reconnect = false
+	mut nc := new_client(o)
+	mut mt := &MockTransport{
+		handler: handler
+	}
+	mt.mu.init()
+	nc.transport = mt
+	nc.state = .connected
+	nc.last_ping = time.now()
+	nc.resp_prefix = '_INBOX.t.'
+	mut r := FrameReader{
+		t: mt
+	}
+	nc.start(mut r)
+	return nc, mt
+}
+
+fn mock_client(handler ?MockHandler) (&Client, &MockTransport) {
+	return mock_client_opts(Options{}, handler)
+}
+
+fn msg_frame(subject string, sid string, data string) string {
+	return 'MSG ${subject} ${sid} ${data.len}\r\n${data}\r\n'
+}
+
+fn hmsg_frame(subject string, sid string, reply string, headers string) string {
+	r := if reply == '' { '' } else { '${reply} ' }
+	return 'HMSG ${subject} ${sid} ${r}${headers.len} ${headers.len}\r\n${headers}\r\n'
+}
+
+// reply_of returns the reply subject of a "PUB <subject> <reply> <n>" line.
+fn reply_of(line string) string {
+	parts := line.split(' ')
+	return if parts.len == 4 { parts[2] } else { '' }
+}
+
+// ===== Core =====
+
+fn test_server_ping_answered_without_application_reads() {
+	mut nc, mut mt := mock_client(none)
+	defer { nc.close() }
+	mt.push('PING\r\n')
+	assert mt.wait_sent('PONG\r\n')
+}
+
+fn test_flush() {
+	mut nc, mut mt := mock_client(none)
+	defer { nc.close() }
+	nc.publish_string('foo', 'hello')!
+	nc.flush()!
+	assert mt.sent().contains('PUB foo 5\r\nhello\r\nPING\r\n')
+}
+
+fn test_flush_timeout() {
+	mut nc, mut mt := mock_client_opts(Options{ flush_timeout: 50 * time.millisecond }, none)
+	defer { nc.close() }
+	mt.no_pong = true
+	nc.flush() or {
+		assert err.msg().contains('flush timed out')
+		return
+	}
+	assert false
+}
+
+fn test_concurrent_publishes() {
+	mut nc, mut mt := mock_client(none)
+	defer { nc.close() }
+	mut threads := []thread{}
+	for w in 0 .. 4 {
+		threads << spawn fn [mut nc] (w int) {
+			for i in 0 .. 500 {
+				nc.publish_string('foo', 'w${w}-${i}') or { panic(err) }
+			}
+		}(w)
+	}
+	threads.wait()
+	nc.flush()!
+	out := mt.sent()
+	assert out.count('PUB foo ') == 2000
+	// frames are never interleaved
+	for w in 0 .. 4 {
+		assert out.contains('w${w}-499\r\n')
+	}
+}
+
+fn test_max_payload_checked_before_buffering() {
+	mut nc, mut mt := mock_client(none)
+	defer { nc.close() }
+	nc.info.max_payload = 4
+	nc.publish_string('foo', 'hello') or {
+		assert err.msg().contains('max_payload')
+		nc.flush()!
+		assert !mt.sent().contains('PUB foo')
+		return
+	}
+	assert false
+}
+
+// ===== Subscriptions =====
+
+fn test_next_msg_and_sub_next_msg() {
+	mut nc, mut mt := mock_client(none)
+	defer { nc.close() }
+	a := nc.subscribe('a')!
+	b := nc.subscribe('b')!
+	mt.push(msg_frame('a', a.sid, 'a1') + msg_frame('b', b.sid, 'b1') + msg_frame('a', a.sid, 'a2'))
+	// sub.next_msg() takes the first message of its own subscription
+	assert b.next_msg(time.second)!.text() == 'b1'
+	// nc.next_msg() returns the others in arrival order
+	assert nc.next_msg()!.text() == 'a1'
+	assert nc.next_msg_timeout(time.second)!.text() == 'a2'
+	nc.next_msg_timeout(20 * time.millisecond) or {
+		assert err.msg() == err_timeout
+		return
+	}
+	assert false
+}
+
+fn test_messages_for_unknown_sid_are_dropped() {
+	mut nc, mut mt := mock_client(none)
+	defer { nc.close() }
+	sub := nc.subscribe('foo')!
+	mt.push(msg_frame('late', '99', 'late') + msg_frame('foo', sub.sid, 'ok'))
+	assert nc.next_msg_timeout(time.second)!.text() == 'ok'
+}
+
+fn test_unsubscribe_discards_buffered_messages() {
+	mut nc, mut mt := mock_client(none)
+	defer { nc.close() }
+	a := nc.subscribe('a')!
+	b := nc.subscribe('b')!
+	mt.push(msg_frame('a', a.sid, 'a1') + msg_frame('b', b.sid, 'b1'))
+	b.next_msg(time.second)!
+	mt.push(msg_frame('b', b.sid, 'b2'))
+	time.sleep(50 * time.millisecond)
+	nc.unsubscribe(a)!
+	assert nc.next_msg_timeout(time.second)!.text() == 'b2'
+	assert mt.wait_sent('UNSUB ${a.sid}\r\n')
+}
+
+fn test_slow_consumer_drops_and_reports() {
+	mut errors := &ErrorLog{}
+	mut nc, mut mt := mock_client_opts(Options{
+		max_pending_msgs: 2
+		on_error:         fn [mut errors] (mut c Client, msg string) {
+			errors.mu.lock()
+			errors.items << msg
+			errors.mu.unlock()
+		}
+	}, none)
+	defer { nc.close() }
+	sub := nc.subscribe('foo')!
+	mut frames := ''
+	for i in 0 .. 5 {
+		frames += msg_frame('foo', sub.sid, 'm${i}')
+	}
+	mt.push(frames)
+	assert wait_until(fn [mut errors] () bool {
+		return errors.len() == 3
+	})
+	assert errors.get(0).contains('slow consumer')
+	assert nc.next_msg_timeout(time.second)!.text() == 'm0'
+	assert nc.next_msg_timeout(time.second)!.text() == 'm1'
+}
+
+// ===== Request / reply =====
 
 fn test_request_keeps_messages_of_other_subscriptions() {
-	// sid 1 = 'foo' subscription, sid 2 = shared response inbox
-	mut nc := mock_client('MSG foo 1 5\r\nhello\r\nMSG _INBOX.t.1 2 3\r\nack\r\nMSG foo 1 5\r\nworld\r\n')
+	// sid 1 = 'foo', sid 2 = shared response inbox (created by the request)
+	mut nc, mut mt := mock_client(fn (line string, payload string) string {
+		if line.starts_with('PUB svc ') {
+			return msg_frame('foo', '1', 'hello') + msg_frame(reply_of(line), '2', 'ack')
+		}
+		return ''
+	})
+	defer { nc.close() }
 	sub := nc.subscribe('foo')!
-
 	reply := nc.request_string('svc', 'ping', time.second)!
 	assert reply.text() == 'ack'
-	assert reply.sid == '2'
-
-	first := nc.next_msg()!
+	first := nc.next_msg_timeout(time.second)!
 	assert first.sid == sub.sid
 	assert first.text() == 'hello'
-	second := nc.next_msg()!
-	assert second.text() == 'world'
-	out := sent(nc)
+	out := mt.sent()
 	assert out.contains('SUB _INBOX.t.* 2\r\n')
 	assert out.contains('PUB svc _INBOX.t.1 4\r\n')
 	// single round trip: no PING/flush and no UNSUB per request
@@ -79,35 +312,44 @@ fn test_request_keeps_messages_of_other_subscriptions() {
 	assert !out.contains('UNSUB')
 }
 
-fn test_request_drops_stale_reply_from_timed_out_request() {
-	// _INBOX.t.1 belonged to an earlier request that timed out; its late reply
-	// must be dropped, not returned to request 2 nor buffered for next_msg().
-	mut nc := mock_client('MSG _INBOX.t.1 1 4\r\nlate\r\nMSG _INBOX.t.2 1 2\r\nr2\r\n')
-	nc.resp_seq = 1
-	reply := nc.request_string('svc', 'b', time.second)!
-	assert reply.text() == 'r2'
-	assert nc.pending_msgs.len == 0
-}
-
 fn test_requests_share_one_inbox() {
-	mut nc := mock_client('MSG _INBOX.t.1 1 2\r\nr1\r\nMSG _INBOX.t.2 1 2\r\nr2\r\n')
-	assert nc.request_string('svc', 'a', time.second)!.text() == 'r1'
-	assert nc.request_string('svc', 'b', time.second)!.text() == 'r2'
-	assert sent(nc).count('SUB ') == 1
+	mut nc, mut mt := mock_client(fn (line string, payload string) string {
+		if line.starts_with('PUB svc ') {
+			return msg_frame(reply_of(line), '1', 're:${payload}')
+		}
+		return ''
+	})
+	defer { nc.close() }
+	assert nc.request_string('svc', 'a', time.second)!.text() == 're:a'
+	assert nc.request_string('svc', 'b', time.second)!.text() == 're:b'
+	assert mt.sent().count('SUB ') == 1
 }
 
-fn test_request_timeout() {
-	mut nc := mock_client('')
-	nc.request_string('svc', 'ping', time.second) or {
+fn test_request_drops_stale_reply() {
+	mut nc, mut mt := mock_client(fn (line string, payload string) string {
+		if line.starts_with('PUB svc ') && payload == 'second' {
+			// late reply to the first (timed out) request, then the real one
+			return msg_frame('_INBOX.t.1', '1', 'late') + msg_frame(reply_of(line), '1', 'r2')
+		}
+		return ''
+	})
+	defer { nc.close() }
+	nc.request_string('svc', 'first', 30 * time.millisecond) or {
 		assert err.msg() == err_request_timeout
-		return
 	}
-	assert false
+	assert nc.request_string('svc', 'second', time.second)!.text() == 'r2'
+	nc.next_msg_timeout(30 * time.millisecond) or { return }
+	assert false, 'stale reply leaked to next_msg()'
 }
 
 fn test_request_no_responders() {
-	hdr := 'NATS/1.0 503\r\n\r\n'
-	mut nc := mock_client('HMSG _INBOX.t.1 1 ${hdr.len} ${hdr.len}\r\n${hdr}\r\n')
+	mut nc, _ := mock_client(fn (line string, payload string) string {
+		if line.starts_with('PUB svc ') {
+			return hmsg_frame(reply_of(line), '1', '', 'NATS/1.0 503\r\n\r\n')
+		}
+		return ''
+	})
+	defer { nc.close() }
 	nc.request_string('svc', 'ping', time.second) or {
 		assert err.msg() == err_no_responders
 		return
@@ -115,197 +357,315 @@ fn test_request_no_responders() {
 	assert false
 }
 
-fn test_next_msg_drops_messages_for_unsubscribed_sid() {
-	mut nc := mock_client('MSG late 9 4\r\nlate\r\nMSG foo 1 2\r\nok\r\n')
-	nc.subscribe('foo')!
-	msg := nc.next_msg()!
-	assert msg.text() == 'ok'
-}
-
-fn test_unsubscribe_discards_buffered_messages() {
-	mut nc := mock_client('')
-	a := nc.subscribe('a')!
-	nc.subscribe('b')!
-	nc.pending_msgs << Msg{
-		subject: 'a'
-		sid:     a.sid
+fn test_request_timeout() {
+	mut nc, _ := mock_client(none)
+	defer { nc.close() }
+	nc.request_string('svc', 'ping', 50 * time.millisecond) or {
+		assert err.msg() == err_request_timeout
+		assert nc.is_connected()
+		return
 	}
-	nc.pending_msgs << Msg{
-		subject: 'b'
-		sid:     '2'
+	assert false
+}
+
+fn test_concurrent_requests() {
+	mut nc, _ := mock_client(fn (line string, payload string) string {
+		if line.starts_with('PUB svc ') {
+			return msg_frame(reply_of(line), '1', 're:${payload}')
+		}
+		return ''
+	})
+	defer { nc.close() }
+	mut threads := []thread int{}
+	for w in 0 .. 8 {
+		threads << spawn fn [mut nc] (w int) int {
+			mut ok := 0
+			for i in 0 .. 25 {
+				body := 'w${w}-${i}'
+				msg := nc.request_string('svc', body, 2 * time.second) or { continue }
+				if msg.text() == 're:${body}' {
+					ok++
+				}
+			}
+			return ok
+		}(w)
 	}
-	nc.unsubscribe(a)!
-	assert nc.pending_msgs.len == 1
-	assert nc.pending_msgs[0].subject == 'b'
+	results := threads.wait()
+	mut total := 0
+	for r in results {
+		total += r
+	}
+	assert total == 200
 }
 
-fn test_fetch_keeps_messages_of_other_subscriptions() {
-	// sid 1 = 'foo' subscription, sid 2 = fetch inbox
-	mut nc := mock_client('PONG\r\nMSG foo 1 5\r\nhello\r\nMSG orders.new 2 2\r\nm1\r\nMSG orders.new 2 2\r\nm2\r\n')
-	nc.subscribe('foo')!
-	mut js := nc.jetstream_with_prefix('\$JS.hub.API')
+// ===== Close =====
 
-	msgs, errs := js.fetch('ORDERS', 'worker', PullFetchOptions{ batch: 2 })!
-	assert errs.len == 0
-	assert msgs.len == 2
-	assert msgs[0].text() == 'm1'
-	assert msgs[1].text() == 'm2'
-	assert sent(nc).contains('PUB \$JS.hub.API.CONSUMER.MSG.NEXT.ORDERS.worker ')
-
-	other := nc.next_msg()!
-	assert other.text() == 'hello'
+fn test_close_flushes_and_stops() {
+	mut closed := &ErrorLog{}
+	mut nc, mut mt := mock_client_opts(Options{
+		on_close: fn [mut closed] (mut c Client) {
+			closed.mu.lock()
+			closed.items << 'closed'
+			closed.mu.unlock()
+		}
+	}, none)
+	sub := nc.subscribe('foo')!
+	mt.push(msg_frame('foo', sub.sid, 'kept'))
+	assert sub.next_msg(time.second)!.text() == 'kept'
+	nc.publish_string('foo', 'last')!
+	sw := time.new_stopwatch()
+	nc.close()
+	assert sw.elapsed() < 500 * time.millisecond
+	assert mt.sent().contains('PUB foo 4\r\nlast\r\n')
+	assert closed.len() == 1
+	assert !nc.is_connected()
+	nc.publish_string('foo', 'x') or { assert err.msg() == err_connection_closed }
+	nc.next_msg() or {
+		assert err.msg() == err_connection_closed
+		return
+	}
+	assert false
 }
 
-fn test_fetch_stops_on_no_messages_status() {
-	hdr := 'NATS/1.0 404 No Messages\r\n\r\n'
-	mut nc := mock_client('PONG\r\nHMSG _INBOX.x 1 ${hdr.len} ${hdr.len}\r\n${hdr}\r\n')
+fn test_close_from_a_callback() {
+	mut nc, _ := mock_client(fn (line string, payload string) string {
+		if line.starts_with('PUB orders ') {
+			return msg_frame(reply_of(line), '1', '{"stream":"S","seq":1}')
+		}
+		return ''
+	})
 	mut js := nc.jetstream()
-	msgs, errs := js.fetch('ORDERS', 'worker', PullFetchOptions{ batch: 5 })!
-	assert msgs.len == 0
-	assert errs.len == 0
+	js.publish_string_async('orders', 'x', fn (mut c Client, subject string, r PublishResult) {
+		c.close()
+	})!
+	assert wait_until(fn [mut nc] () bool {
+		return !nc.is_connected()
+	})
 }
+
+// ===== Async publish =====
 
 struct AckLog {
 mut:
+	mu      sync.Mutex
 	results []string
 }
 
-fn test_publish_async_uses_shared_inbox_and_routes_acks() {
-	ack1 := '{"stream":"S","seq":1}'
-	ack2 := '{"stream":"S","seq":2}'
-	no_stream := 'NATS/1.0 503\r\n\r\n'
-	mut nc := mock_client('MSG _INBOX.t.2 1 ${ack2.len}\r\n${ack2}\r\nMSG _INBOX.t.1 1 ${ack1.len}\r\n${ack1}\r\n' +
-		'HMSG _INBOX.t.3 1 ${no_stream.len} ${no_stream.len}\r\n${no_stream}\r\nMSG foo 2 2\r\nok\r\n')
+fn (mut l AckLog) add(s string) {
+	l.mu.lock()
+	l.results << s
+	l.mu.unlock()
+}
+
+fn (mut l AckLog) all() []string {
+	l.mu.lock()
+	r := l.results.clone()
+	l.mu.unlock()
+	return r
+}
+
+struct ErrorLog {
+mut:
+	mu    sync.Mutex
+	items []string
+}
+
+fn (mut l ErrorLog) len() int {
+	l.mu.lock()
+	n := l.items.len
+	l.mu.unlock()
+	return n
+}
+
+fn (mut l ErrorLog) get(i int) string {
+	l.mu.lock()
+	s := l.items[i]
+	l.mu.unlock()
+	return s
+}
+
+fn wait_until(cond fn () bool) bool {
+	deadline := time.now().add(2 * time.second)
+	for time.now() < deadline {
+		if cond() {
+			return true
+		}
+		time.sleep(2 * time.millisecond)
+	}
+	return false
+}
+
+fn ack_handler(line string, payload string) string {
+	reply := reply_of(line)
+	if !reply.starts_with('_INBOX.t.') {
+		return ''
+	}
+	if line.starts_with('PUB nostream ') {
+		return hmsg_frame(reply, '1', '', 'NATS/1.0 503\r\n\r\n')
+	}
+	if line.starts_with('PUB slow ') {
+		return ''
+	}
+	seq := reply.all_after_last('.')
+	return msg_frame(reply, '1', '{"stream":"S","seq":${seq}}')
+}
+
+fn test_publish_async_callbacks_run_without_application_reads() {
+	mut nc, mut mt := mock_client(ack_handler)
+	defer { nc.close() }
 	mut js := nc.jetstream()
 	mut log := &AckLog{}
 	cb := fn [mut log] (mut nc Client, subject string, r PublishResult) {
 		if r.error_msg != '' {
-			log.results << '${subject}:err'
+			log.add('${subject}:err')
 		} else {
-			log.results << '${subject}:${r.ack.seq}'
+			log.add('${subject}:${r.ack.seq}')
 		}
 	}
 	js.publish_string_async('a', 'x', cb)!
 	js.publish_string_async('b', 'y', cb)!
 	js.publish_string_async('nostream', 'z', cb)!
-	assert nc.pending_publishes.len == 3
-	nc.subscribe('foo')!
-
-	// next_msg() processes the three ACKs (out of order) and returns 'ok'
-	msg := nc.next_msg()!
-	assert msg.text() == 'ok'
-	assert log.results == ['b:2', 'a:1', 'nostream:err']
-	assert nc.pending_publishes.len == 0
-
-	out := sent(nc)
-	assert out.count('SUB ') == 2 // shared inbox + foo
+	// No next_msg()/flush(): the background threads deliver the ACKs.
+	assert wait_until(fn [mut log] () bool {
+		return log.all().len == 3
+	})
+	assert log.all() == ['a:1', 'b:2', 'nostream:err']
+	assert js.publish_async_pending() == 0
+	out := mt.sent()
+	assert out.count('SUB ') == 1 // shared inbox only
 	assert !out.contains('PING')
 }
 
-fn test_publish_async_timeout() {
-	mut nc := mock_client('MSG foo 2 2\r\nok\r\n')
-	nc.opts.publish_async_timeout = 0
+fn test_publish_async_complete() {
+	mut nc, _ := mock_client(ack_handler)
+	defer { nc.close() }
 	mut js := nc.jetstream()
 	mut log := &AckLog{}
-	js.publish_string_async('a', 'x', fn [mut log] (mut nc Client, subject string, r PublishResult) {
-		log.results << r.error_msg
-	})!
-	nc.subscribe('foo')!
-	time.sleep(2 * time.millisecond)
-	nc.next_msg()!
-	assert log.results.len == 1
-	assert log.results[0].contains('timeout')
-	assert nc.pending_publishes.len == 0
+	for _ in 0 .. 50 {
+		js.publish_string_async('a', 'x', fn [mut log] (mut nc Client, subject string, r PublishResult) {
+			log.add('${r.ack.seq}')
+		})!
+	}
+	js.publish_async_complete(2 * time.second)!
+	// complete() returns once every callback has run
+	assert log.all().len == 50
+	assert js.publish_async_pending() == 0
 }
 
-fn test_publish_async_complete_waits_for_all_acks() {
-	ack1 := '{"stream":"S","seq":1}'
-	ack2 := '{"stream":"S","seq":2}'
-	mut nc := mock_client('MSG _INBOX.t.1 1 ${ack1.len}\r\n${ack1}\r\nMSG foo 2 2\r\nok\r\nMSG _INBOX.t.2 1 ${ack2.len}\r\n${ack2}\r\n')
+fn test_publish_async_timeout() {
+	mut nc, _ := mock_client_opts(Options{ publish_async_timeout: 10 * time.millisecond },
+		ack_handler)
+	defer { nc.close() }
 	mut js := nc.jetstream()
 	mut log := &AckLog{}
-	cb := fn [mut log] (mut nc Client, subject string, r PublishResult) {
-		log.results << '${r.ack.seq}'
-	}
-	js.publish_string_async('a', 'x', cb)!
-	nc.subscribe('foo')!
-	js.publish_string_async('a', 'y', cb)!
-	assert js.publish_async_pending() == 2
-
-	// returns as soon as both ACKs are in, without waiting for the timeout
-	js.publish_async_complete(time.second)!
-	assert log.results == ['1', '2']
-	assert js.publish_async_pending() == 0
-	// the regular message received meanwhile is kept
-	assert nc.next_msg()!.text() == 'ok'
+	js.publish_string_async('slow', 'x', fn [mut log] (mut nc Client, subject string, r PublishResult) {
+		log.add(r.error_msg)
+	})!
+	js.publish_async_complete(2 * time.second)!
+	assert log.all().len == 1
+	assert log.all()[0].contains('timeout')
 }
 
 fn test_publish_async_complete_timeout() {
-	mut nc := mock_client('')
+	mut nc, _ := mock_client(ack_handler)
+	defer { nc.close() }
 	mut js := nc.jetstream()
-	js.publish_string_async('a', 'x', fn (mut nc Client, subject string, r PublishResult) {})!
-	js.publish_async_complete(20 * time.millisecond) or {
+	js.publish_string_async('slow', 'x', fn (mut c Client, subject string, r PublishResult) {})!
+	js.publish_async_complete(30 * time.millisecond) or {
 		assert err.msg().contains('1 async publish(es) still pending')
 		return
 	}
 	assert false
 }
 
-fn test_flush_routes_async_acks() {
-	ack := '{"stream":"S","seq":7}'
-	mut nc := mock_client('MSG _INBOX.t.1 1 ${ack.len}\r\n${ack}\r\nPONG\r\n')
-	mut js := nc.jetstream()
-	mut log := &AckLog{}
-	js.publish_string_async('a', 'x', fn [mut log] (mut nc Client, subject string, r PublishResult) {
-		log.results << '${r.ack.seq}'
-	})!
-	nc.flush()!
-	assert log.results == ['7']
-	assert nc.pending_msgs.len == 0
+// ===== Fetch =====
+
+fn test_fetch_keeps_messages_of_other_subscriptions() {
+	// sid 1 = 'foo', sid 2 = fetch inbox
+	mut nc, mut mt := mock_client(fn (line string, payload string) string {
+		if line.contains('CONSUMER.MSG.NEXT.ORDERS.worker') {
+			return msg_frame('foo', '1', 'hello') + msg_frame('orders.new', '2', 'm1') +
+				msg_frame('orders.new', '2', 'm2')
+		}
+		return ''
+	})
+	defer { nc.close() }
+	nc.subscribe('foo')!
+	mut js := nc.jetstream_with_prefix('\$JS.hub.API')
+	msgs, errs := js.fetch('ORDERS', 'worker', PullFetchOptions{ batch: 2 })!
+	assert errs.len == 0
+	assert msgs.map(it.text()) == ['m1', 'm2']
+	assert mt.sent().contains('PUB \$JS.hub.API.CONSUMER.MSG.NEXT.ORDERS.worker ')
+	assert nc.next_msg_timeout(time.second)!.text() == 'hello'
 }
 
-struct DisconnectCount {
-mut:
-	n int
-}
-
-fn test_request_timeout_does_not_reconnect() {
-	// Reproduces the CI hang: with allow_reconnect, a read timeout used to be
-	// treated as a lost connection and trigger reconnect() in a loop.
-	mut nc := mock_client('')
-	mut count := &DisconnectCount{}
-	nc.opts.allow_reconnect = true
-	nc.opts.on_disconnect = fn [mut count] (mut c Client) {
-		count.n++
+fn test_fetch_status_handling() {
+	for status, want_errs in {
+		'404 No Messages': 0
+		'400 Bad Request': 1
+	} {
+		mut nc, _ := mock_client(fn [status] (line string, payload string) string {
+			if line.contains('CONSUMER.MSG.NEXT') {
+				return hmsg_frame('x', '1', '', 'NATS/1.0 ${status}\r\n\r\n')
+			}
+			return ''
+		})
+		mut js := nc.jetstream()
+		msgs, errs := js.fetch('ORDERS', 'worker', PullFetchOptions{ batch: 5 })!
+		nc.close()
+		assert msgs.len == 0
+		assert errs.len == want_errs, status
+		if want_errs > 0 {
+			assert errs[0].msg().contains(status)
+		}
 	}
-	nc.request_string('svc', 'ping', 50 * time.millisecond) or {
-		assert err.msg() == err_request_timeout
-		assert count.n == 0
-		return
-	}
-	assert false
 }
 
-fn test_should_reconnect() {
-	mut nc := mock_client('')
-	nc.opts.allow_reconnect = true
-	assert !nc.should_reconnect(error('net: op timed out'))
-	assert nc.should_reconnect(error('net: socket error: 104'))
-	assert nc.should_reconnect(none)
-	nc.connecting = true
-	assert !nc.should_reconnect(error('net: socket error: 104'))
-	nc.connecting = false
-	nc.opts.allow_reconnect = false
-	assert !nc.should_reconnect(none)
+fn test_pull_request_json() {
+	assert pull_request_json(PullFetchOptions{ batch: 5, idle_timeout_ms: 2000 }) == '{"batch":5,"expires":2000000000}'
+	assert pull_request_json(PullFetchOptions{ batch: 1, idle_timeout_ms: 0, max_bytes: 64 }) == '{"batch":1,"max_bytes":64}'
 }
+
+// ===== Ordered consumer =====
 
 fn js_msg(sid string, cseq u64, sseq u64, data string) string {
 	reply := '\$JS.ACK.S.C.1.${sseq}.${cseq}.1700000000000000000.0'
 	return 'MSG orders ${sid} ${reply} ${data.len}\r\n${data}\r\n'
 }
 
-fn api_reply(n int, json string) string {
-	return 'MSG _INBOX.t.${n} 2 ${json.len}\r\n${json}\r\n'
+// OrderedScript plays a JetStream server for one ordered consumer. Delivery
+// inbox sids: 1 for the first consumer, 3 after a reset (2 is the shared
+// response inbox).
+@[heap]
+struct OrderedScript {
+mut:
+	mu      sync.Mutex
+	creates int
+	first   string // messages delivered by consumer C1
+	second  string // messages delivered by consumer C2 (after a reset)
+}
+
+fn (mut o OrderedScript) handle(line string, payload string) string {
+	reply := reply_of(line)
+	if line.contains('CONSUMER.CREATE') {
+		o.mu.lock()
+		o.creates++
+		n := o.creates
+		o.mu.unlock()
+		info := '{"stream_name":"S","name":"C${n}"}'
+		data := if n == 1 { o.first } else { o.second }
+		return msg_frame(reply, '2', info) + data
+	}
+	if line.contains('CONSUMER.DELETE') {
+		return msg_frame(reply, '2', '{"success":true}')
+	}
+	return ''
+}
+
+fn ordered_client(mut script OrderedScript) (&Client, &MockTransport) {
+	return mock_client(fn [mut script] (line string, payload string) string {
+		return script.handle(line, payload)
+	})
 }
 
 fn test_parse_js_ack_reply() {
@@ -319,13 +679,14 @@ fn test_parse_js_ack_reply() {
 
 fn test_ordered_consumer_flow_control_and_gap_reset() {
 	fc := 'NATS/1.0 100 FlowControl Request\r\n\r\n'
-	// sid 1 = first delivery inbox, sid 2 = shared response inbox,
-	// sid 3 = delivery inbox after the reset
-	script := api_reply(1, '{"stream_name":"S","name":"C1"}') + js_msg('1', 1, 10, 'a') +
-		'HMSG orders 1 \$JS.FC.S.xyz ${fc.len} ${fc.len}\r\n${fc}\r\n' + js_msg('1', 3, 12, 'c') + // gap: cseq 2 missing
-	api_reply(2, '{"success":true}') + api_reply(3, '{"stream_name":"S","name":"C2"}') +
-		js_msg('3', 1, 11, 'b') + js_msg('3', 2, 12, 'c')
-	mut nc := mock_client(script)
+	mut script := &OrderedScript{
+		// cseq 2 is missing: gap
+		first:  js_msg('1', 1, 10, 'a') + hmsg_frame('orders', '1', '\$JS.FC.S.xyz', fc) +
+			js_msg('1', 3, 12, 'c')
+		second: js_msg('3', 1, 11, 'b') + js_msg('3', 2, 12, 'c')
+	}
+	mut nc, mut mt := ordered_client(mut script)
+	defer { nc.close() }
 	mut js := nc.jetstream()
 	mut oc := js.ordered_consumer('S', OrderedConsumerOptions{})!
 	assert oc.name() == 'C1'
@@ -338,7 +699,7 @@ fn test_ordered_consumer_flow_control_and_gap_reset() {
 	assert oc.resets() == 1
 	assert oc.name() == 'C2'
 
-	out := sent(nc)
+	out := mt.sent()
 	assert out.contains('PUB \$JS.FC.S.xyz 0\r\n')
 	assert out.contains('"ack_policy":"none"')
 	assert out.contains('UNSUB 1\r\n')
@@ -349,21 +710,25 @@ fn test_ordered_consumer_flow_control_and_gap_reset() {
 
 fn test_ordered_consumer_heartbeat_detects_gap() {
 	hb := 'NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 2\r\nNats-Last-Stream: 2\r\n\r\n'
-	script := api_reply(1, '{"stream_name":"S","name":"C1"}') + js_msg('1', 1, 1, 'a') +
-		'HMSG _INBOX.hb 1 ${hb.len} ${hb.len}\r\n${hb}\r\n' + api_reply(2, '{"success":true}') +
-		api_reply(3, '{"stream_name":"S","name":"C2"}') + js_msg('3', 1, 2, 'b')
-	mut nc := mock_client(script)
+	mut script := &OrderedScript{
+		first:  js_msg('1', 1, 1, 'a') + hmsg_frame('_INBOX.hb', '1', '', hb)
+		second: js_msg('3', 1, 2, 'b')
+	}
+	mut nc, mut mt := ordered_client(mut script)
+	defer { nc.close() }
 	mut js := nc.jetstream()
 	mut oc := js.ordered_consumer('S', OrderedConsumerOptions{})!
 	assert oc.next(time.second)!.text() == 'a'
 	// heartbeat says 2 messages were sent but only 1 was received: reset
 	assert oc.next(time.second)!.text() == 'b'
 	assert oc.resets() == 1
-	assert sent(nc).contains('"opt_start_seq":2')
+	assert mt.sent().contains('"opt_start_seq":2')
 }
 
 fn test_ordered_consumer_timeout() {
-	mut nc := mock_client(api_reply(1, '{"stream_name":"S","name":"C1"}'))
+	mut script := &OrderedScript{}
+	mut nc, _ := ordered_client(mut script)
+	defer { nc.close() }
 	mut js := nc.jetstream()
 	mut oc := js.ordered_consumer('S', OrderedConsumerOptions{})!
 	oc.next(20 * time.millisecond) or {
@@ -371,19 +736,4 @@ fn test_ordered_consumer_timeout() {
 		return
 	}
 	assert false
-}
-
-fn test_pull_request_json() {
-	assert pull_request_json(PullFetchOptions{ batch: 5, idle_timeout_ms: 2000 }) == '{"batch":5,"expires":2000000000}'
-	assert pull_request_json(PullFetchOptions{ batch: 1, idle_timeout_ms: 0, max_bytes: 64 }) == '{"batch":1,"max_bytes":64}'
-}
-
-fn test_fetch_reports_server_errors_instead_of_messages() {
-	hdr := 'NATS/1.0 400 Bad Request\r\n\r\n'
-	mut nc := mock_client('HMSG _INBOX.x 1 ${hdr.len} ${hdr.len}\r\n${hdr}\r\n')
-	mut js := nc.jetstream()
-	msgs, errs := js.fetch('ORDERS', 'worker', PullFetchOptions{ batch: 5 })!
-	assert msgs.len == 0
-	assert errs.len == 1
-	assert errs[0].msg().contains('400 Bad Request')
 }

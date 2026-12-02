@@ -44,7 +44,7 @@ jobs:
   integration:
     name: Integration tests (NATS + JetStream)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     needs: check
     steps:
       - name: Checkout
@@ -58,22 +58,54 @@ jobs:
           make -C "$RUNNER_TEMP/v"
           echo "$RUNNER_TEMP/v" >> "$GITHUB_PATH"
 
-      - name: Start NATS server
+      - name: Start NATS servers
         run: |
+          # TLS: self-signed certificate (the TLS test does not verify it)
+          mkdir -p "$RUNNER_TEMP/certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            -keyout "$RUNNER_TEMP/certs/key.pem" -out "$RUNNER_TEMP/certs/cert.pem"
+          chmod 644 "$RUNNER_TEMP/certs/"*.pem
+          printf 'port: 4222\ntls {\n  cert_file: "/certs/cert.pem"\n  key_file: "/certs/key.pem"\n}\n' > "$RUNNER_TEMP/certs/tls.conf"
+          # Short ping interval: a client that never reads is dropped after ~3s
+          printf 'port: 4222\nping_interval: "1s"\nping_max: 2\n' > "$RUNNER_TEMP/ping.conf"
+
           docker run -d --name nats -p 4222:4222 nats:2.14-alpine -js
-          for i in $(seq 1 20); do
-            nc -z 127.0.0.1 4222 && exit 0
-            sleep 1
+          docker run -d --name nats-ping -p 4223:4222 -v "$RUNNER_TEMP/ping.conf:/ping.conf:ro" nats:2.14-alpine -c /ping.conf
+          docker run -d --name nats-tls -p 4224:4222 -v "$RUNNER_TEMP/certs:/certs:ro" nats:2.14-alpine -c /certs/tls.conf
+          for port in 4222 4223 4224; do
+            for i in $(seq 1 20); do
+              nc -z 127.0.0.1 $port && break
+              sleep 1
+            done
+            nc -z 127.0.0.1 $port || { echo "NATS on $port did not start"; docker logs nats; docker logs nats-ping; docker logs nats-tls; exit 1; }
           done
-          echo "NATS did not start" && docker logs nats && exit 1
 
       - name: Integration tests
         working-directory: nats
         env:
           NATS_INTEGRATION: '1'
           NATS_URL: nats://127.0.0.1:4222
+          NATS_PING_URL: nats://127.0.0.1:4223
+          NATS_TLS_URL: tls://localhost:4224
         run: v -path "@vlib|${{ github.workspace }}" test tests/
+
+      - name: Unit and integration tests under ThreadSanitizer
+        working-directory: nats
+        env:
+          NATS_INTEGRATION: '1'
+          NATS_URL: nats://127.0.0.1:4222
+          NATS_PING_URL: nats://127.0.0.1:4223
+          NATS_TLS_URL: tls://localhost:4224
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          v -cc gcc -cflags "-fsanitize=thread -g" -ldflags "-fsanitize=thread" test *_test.v
+          v -cc gcc -cflags "-fsanitize=thread -g" -ldflags "-fsanitize=thread" \
+            -path "@vlib|${{ github.workspace }}" test tests/
 
       - name: NATS logs on failure
         if: failure()
-        run: docker logs nats
+        run: |
+          docker logs nats
+          docker logs nats-ping
+          docker logs nats-tls

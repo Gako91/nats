@@ -43,13 +43,13 @@ pub fn (mut js JetStream) publish_string(subject string, data string) !PubAck {
 }
 
 // publish_async sends a message to a JetStream stream without waiting for the ACK.
-// The ACK comes back on the client's shared response inbox and `callback` is
-// invoked from next_msg(), flush() or publish_async_complete() when it arrives,
-// or with a timeout error after Options.publish_async_timeout.
-// No SUB/flush per message: the call only writes the PUB and returns.
+// `callback` runs on the client's dispatch thread when the ACK arrives, or
+// with a timeout error after Options.publish_async_timeout. Use
+// publish_async_complete() to wait until every callback has run.
 pub fn (mut js JetStream) publish_async(subject string, data []u8, callback PublishAckCallback) ! {
 	reply := js.nc.new_resp_subject()!
-	// Register before publishing so a fast ACK always finds its entry.
+	// Registered before publishing so a fast ACK always finds its entry.
+	js.nc.mu.lock()
 	js.nc.pending_publishes[reply] = PendingPublish{
 		inbox:      reply
 		subject:    subject
@@ -57,41 +57,45 @@ pub fn (mut js JetStream) publish_async(subject string, data []u8, callback Publ
 		created_at: time.now()
 		timeout_ms: js.nc.opts.publish_async_timeout.milliseconds()
 	}
+	js.nc.mu.unlock()
 	js.nc.publish_with_reply(subject, reply, data) or {
+		js.nc.mu.lock()
 		js.nc.pending_publishes.delete(reply)
+		js.nc.mu.unlock()
 		return err
 	}
 }
 
-// publish_async_complete processes incoming frames until every pending async
-// publish has completed (callback invoked) or `timeout` elapses. Messages for
-// regular subscriptions received meanwhile are kept for next_msg().
+// publish_async_complete waits until every pending async publish has
+// completed (its callback has run) or `timeout` elapses.
 pub fn (mut js JetStream) publish_async_complete(timeout time.Duration) ! {
 	deadline := time.now().add(timeout)
-	defer {
-		js.nc.set_read_timeout(js.nc.opts.connect_timeout)
-	}
-	for js.nc.pending_publishes.len > 0 {
+	for {
+		n := js.publish_async_pending()
+		if n == 0 {
+			return
+		}
 		remaining := deadline - time.now()
 		if remaining <= 0 {
-			return error('nats: ${js.nc.pending_publishes.len} async publish(es) still pending after ${timeout}')
+			return error('nats: ${n} async publish(es) still pending after ${timeout}')
 		}
-		js.nc.set_read_timeout(remaining)
-		msg, deliver := js.nc.read_frame() or {
-			if is_timeout_error(err) {
-				continue
+		wait := if remaining < queue_poll { remaining } else { queue_poll }
+		select {
+			_ := <-js.nc.acks_changed {
 			}
-			return err
-		}
-		if deliver {
-			js.nc.pending_msgs << msg
+			wait {
+			}
 		}
 	}
 }
 
-// publish_async_pending returns the number of async publishes awaiting an ACK.
-pub fn (js &JetStream) publish_async_pending() int {
-	return js.nc.pending_publishes.len
+// publish_async_pending returns the number of async publishes whose callback
+// has not run yet.
+pub fn (mut js JetStream) publish_async_pending() int {
+	js.nc.mu.lock()
+	n := js.nc.pending_publishes.len
+	js.nc.mu.unlock()
+	return n
 }
 
 // publish_string_async is a convenience wrapper around publish_async that converts string to bytes.

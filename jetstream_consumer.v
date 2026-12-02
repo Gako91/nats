@@ -276,10 +276,9 @@ pub fn (mut js JetStream) fetch(stream_name string, consumer_name string, opts P
 	// A dedicated inbox per fetch: the server can still deliver to it after
 	// we return, and those late messages must not reach another request.
 	// No flush needed: the server processes SUB before the following PUB.
-	inbox := new_inbox()
-	sub := js.nc.subscribe(inbox)!
+	sub := js.nc.subscribe_private(new_inbox())!
 	defer { js.nc.unsubscribe(sub) or {} }
-	js.nc.publish_with_reply(subject, inbox, pull_request_json(opts).bytes())!
+	js.nc.publish_with_reply(subject, sub.subject, pull_request_json(opts).bytes())!
 
 	mut messages := []Msg{}
 	mut errors := []IError{}
@@ -289,20 +288,14 @@ pub fn (mut js JetStream) fetch(stream_name string, consumer_name string, opts P
 		js.nc.opts.connect_timeout
 	}
 	deadline := time.now().add(timeout)
-	defer {
-		js.nc.set_read_timeout(js.nc.opts.connect_timeout)
-	}
 
 	for messages.len < opts.batch {
 		remaining := deadline - time.now()
 		if remaining <= 0 {
 			break
 		}
-		js.nc.set_read_timeout(remaining)
-
-		// Only messages for this pull request; others are kept for next_msg().
-		msg := js.nc.next_msg_for_sid(sub.sid) or {
-			if !is_timeout_error(err) {
+		msg := sub.next_msg(remaining) or {
+			if err.msg() != err_timeout {
 				errors << err
 			}
 			break
@@ -405,21 +398,12 @@ pub fn (mut oc OrderedConsumer) next(timeout time.Duration) !Msg {
 	}
 	mut nc := oc.js.nc
 	deadline := time.now().add(timeout)
-	defer {
-		nc.set_read_timeout(nc.opts.connect_timeout)
-	}
 	for {
 		remaining := deadline - time.now()
 		if remaining <= 0 {
 			return error(err_timeout)
 		}
-		nc.set_read_timeout(remaining)
-		msg := nc.next_msg_for_sid(oc.sub.sid) or {
-			if is_timeout_error(err) {
-				return error(err_timeout)
-			}
-			return err
-		}
+		msg := oc.sub.next_msg(remaining)!
 
 		if msg.status == 100 {
 			// Flow control request: the server waits for an empty reply
@@ -467,7 +451,7 @@ pub fn (mut oc OrderedConsumer) close() {
 fn (mut oc OrderedConsumer) create() ! {
 	mut nc := oc.js.nc
 	// Subscribe before creating the consumer so no message is missed.
-	sub := nc.subscribe(new_inbox())!
+	sub := nc.subscribe_private(new_inbox())!
 	mut cfg := ConsumerConfig{
 		deliver_subject: sub.subject
 		deliver_policy:  oc.opts.deliver_policy
