@@ -8,10 +8,13 @@ The project focuses on simplicity, performance and idiomatic V APIs, while progr
 
 ## Status
 
-Early development. The current implementation provides a synchronous client:
+Early development. Each connection runs a background reader, so messages,
+replies, acknowledgements and server `PING`s are handled even when the
+application only publishes:
 
-- TCP connection to a `nats://` server with high-performance custom input buffering (reducing syscalls)
-- NATS protocol handshake (`INFO`, `CONNECT`, `PING`/`PONG`)
+- TCP or TLS connection to a `nats://` / `tls://` server, shared safely by all threads
+- NATS protocol handshake (`INFO`, `CONNECT`, `PING`/`PONG`), server PINGs answered automatically, stale connection detection
+- batched writes: `publish` appends to a buffer, a writer thread sends it
 - `publish`, `subscribe`, `unsubscribe`, `flush`, `request`/`reply`
 - headers / `HMSG` parsing and no-responders handling
 - server `max_payload` checks before publish
@@ -175,6 +178,11 @@ mut opts := nats.Options{
 	allow_reconnect: true          // Reconnect on disconnect
 	max_reconnects: 60             // Max reconnect attempts
 	reconnect_time_wait: 2 * time.second  // Wait between reconnects
+	ping_interval: 2 * time.minute // Client PING period (stale connection detection)
+	max_pings_out: 2               // Unanswered PINGs before reconnecting
+	max_pending_msgs: 65536        // Buffered messages per queue (then: slow consumer)
+	max_outbound_bytes: 64 * 1024 * 1024 // Outbound buffer; publish fails beyond it
+	flush_timeout: 10 * time.second // How long flush() waits for the server PONG
 	on_disconnect: fn (mut nc nats.Client) {
 		println('Disconnected from NATS')
 	}
@@ -188,6 +196,35 @@ mut opts := nats.Options{
 
 mut nc := nats.connect_with_options(opts)!
 ```
+
+## Threads, receiving and callbacks
+
+`connect()` returns a `&Client` that can be shared between threads. Each client
+runs four threads: a reader, a writer, a timer (PINGs and async publish
+timeouts) and a dispatcher for callbacks.
+
+Receiving messages:
+
+```v
+msg := nc.next_msg()!                          // any subscription, blocks
+msg2 := nc.next_msg_timeout(time.second)!      // nats.err_timeout when idle
+msg3 := sub.next_msg(time.second)!             // this subscription only
+```
+
+Messages wait in a queue of up to `max_pending_msgs` messages. When it is full,
+new messages are dropped and `on_error` receives `nats.err_slow_consumer`.
+
+Sending: `publish()` only appends to a buffer, so it returns before the server
+has the message. `flush()` waits until the server has processed everything
+sent before it (it sends `PING` and waits for the `PONG`). `close()` sends the
+buffered messages before closing. During a reconnect, publishes stay in the
+buffer (up to `max_outbound_bytes`) and are sent once reconnected.
+
+Callbacks (`on_disconnect`, `on_reconnect`, `on_error`, `on_close` and async
+publish callbacks) run in order on the dispatcher thread, never on the reader.
+A callback may call client methods (publish, request, even `close()`), but it
+should not wait for another callback: `publish_async_complete()` called from a
+callback waits until its timeout.
 
 ## Troubleshooting
 
@@ -262,9 +299,12 @@ This repository follows the usual layout for a V library module:
 ├── nats.v                    # root module marker / public package entry
 ├── options.v                 # connection options
 ├── client.v                  # Client type and state
-├── connection.v              # connect, close, flush, socket I/O
+├── connection.v              # connect, close, flush, reader/writer/timer threads, reconnect
+├── transport.v               # TCP/TLS transports and protocol frame reader
+├── queue.v                   # bounded message queues
+├── dispatch.v                # callback dispatcher thread
 ├── protocol.v                # NATS protocol constants and CONNECT payload
-├── parser.v                  # INFO and MSG parsing
+├── parser.v                  # header block parsing
 ├── publish.v                 # publish helpers
 ├── subscribe.v               # subscribe, unsubscribe, next_msg
 ├── request.v                 # request/reply and inbox generation
@@ -276,9 +316,10 @@ This repository follows the usual layout for a V library module:
 ├── jetstream_api.v           # JetStream API request helper
 ├── jetstream_stream.v        # stream operations
 ├── jetstream_publish.v       # JetStream publish acknowledgements
-├── jetstream_consumer.v      # reserved for consumer management
+├── jetstream_consumer.v      # consumers, pull fetch, ordered consumer
 ├── jetstream_kv.v            # reserved for KV helpers
 ├── jetstream_objectstore.v   # reserved for object store helpers
+├── client_test.v             # unit tests against an in-memory fake server
 ├── nats_test.v
 ├── protocol_test.v
 ├── docker-compose.yml         # local NATS server for integration tests
@@ -364,8 +405,8 @@ async_callback := fn (mut c nats.Client, subject string, result nats.PublishResu
 
 js.publish_string_async('events.user.created', 'user data', async_callback)!
 
-// The client has no background reader: callbacks run when the connection is
-// read (next_msg(), flush() or publish_async_complete()).
+// Callbacks run on the dispatcher thread as ACKs arrive.
+// publish_async_complete() waits until every pending publish got its callback.
 js.publish_async_complete(5 * time.second)!
 ```
 
@@ -428,6 +469,17 @@ Run optional integration tests against a local NATS server:
 ```sh
 docker compose -f docker-compose.yml up -d
 NATS_INTEGRATION=1 v test tests
+```
+
+Some tests need extra servers and are skipped otherwise:
+`NATS_PING_URL` (a server with `ping_interval: "1s"` and `ping_max: 2`) and
+`NATS_TLS_URL` (a TLS server, e.g. `tls://localhost:4443`; the certificate is
+not verified). See `.github/workflows/ci.yml` for the setup.
+
+Check for data races with ThreadSanitizer:
+
+```sh
+v -cc gcc -cflags "-fsanitize=thread -g" -ldflags "-fsanitize=thread" test *_test.v
 ```
 
 Run the basic benchmark:

@@ -1,12 +1,25 @@
 # Roadmap
 
+## 0.2.0 — background reader (2026-12)
+
+- Reader, writer, timer and dispatcher threads per connection
+- Server PINGs answered even when the application only publishes; client PINGs detect stale connections
+- `publish()` is buffered; `flush()` waits for the server PONG
+- TCP and TLS share one transport; TLS reads and writes are serialized safely
+- `connect()` returns `&Client`; `nc.next_msg()` blocks, `nc.next_msg_timeout()` and `sub.next_msg()` take a timeout
+- Callbacks run in order on a dedicated thread
+- Bounded queues (`max_pending_msgs`, slow consumer error) and outbound buffer (`max_outbound_bytes`)
+- CI: ping-interval and TLS servers, ThreadSanitizer
+
+Next: `subscribe_cb` (per-subscription callbacks), `drain()`, a dedicated limit for publishes buffered during reconnect.
+
 ## Latest Updates (2026-07-15)
 
 ### Recently Implemented ✅
 
 1. **Async Publish** — `publish_async()` with non-blocking ACK handling
    - Configurable timeout via `Options.publish_async_timeout` (default: 5s)
-   - ACKs are processed when the connection is read: `next_msg()`, `flush()` or `publish_async_complete(timeout)`
+   - ACKs are processed by the background reader (since 0.2.0)
    - All requests and async publishes share one response inbox subscription (`_INBOX.<id>.*`)
    - Automatic callback invocation when ACKs arrive
    - Cleanup of expired pending publishes

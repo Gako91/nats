@@ -1,6 +1,6 @@
 # Background reader — design notes
 
-Status: spike done, implementation not started. Target version: 0.2.0.
+Status: implemented in 0.2.0, except `subscribe_cb()` and `drain()`.
 
 ## Problem
 
@@ -75,15 +75,34 @@ someone else's data. Order:
 Reconnect is driven by the reader thread itself, so no other thread swaps the
 socket under it.
 
-## Next steps
+## Implementation notes
+
+- Received messages go to bounded `MsgQueue`s rather than V channels: one
+  shared queue for `nc.next_msg()`, a private one per internal subscription
+  (fetch, ordered consumer, response inbox). A queue can be searched by sid,
+  which `sub.next_msg()` needs on the shared queue.
+- `request()` waiters and async publish acks are routed by the reader through
+  the shared response inbox.
+- Lock order: `fmu` (flusher/transport swap) → `mu` (client state) → `wmu`
+  (outbound buffer).
+
+## Done
 
 1. Transport + batched writer + reader thread + `PING`/`PONG` + `flush()`.
-2. Per-subscription channels, `request()` and async ACKs through them,
+2. Message queues, `request()` and async ACKs routed by the reader,
    dispatch thread for callbacks.
 3. Pinger (stale connection detection), reconnect owned by the reader,
    clean `close()`.
-4. `sub.next_msg(timeout)`, `subscribe_cb()`, `drain()`.
+4. `sub.next_msg(timeout)`.
 5. JetStream: `fetch()`, ordered consumer and `publish_async_complete()` on
-   channels.
-6. CI: ThreadSanitizer job, `ping_interval: 1s` server config for a
-   publish-only test, TLS integration tests.
+   the reader.
+6. CI: ThreadSanitizer, `ping_interval: 1s` server for a publish-only test,
+   TLS integration tests.
+
+## Next steps
+
+- `subscribe_cb()`: per-subscription callbacks on the dispatcher.
+- `drain()`.
+- Review buffering during reconnect: publishes are kept in the outbound
+  buffer (up to `max_outbound_bytes`) and sent after the reconnect; a
+  separate, smaller limit for that phase may be preferable.
