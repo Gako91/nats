@@ -3,6 +3,7 @@ module main
 import nats
 import os
 import rand
+import net.ssl
 import time
 
 const integration_env = 'NATS_INTEGRATION'
@@ -135,20 +136,25 @@ fn test_integration_reconnect() {
 	msg := nc.next_msg()!
 	assert msg.text() == 'first message'
 
-	// Simulate unexpected connection loss by closing the socket
+	// Simulate an unexpected connection loss: the background reader notices
+	// it and reconnects, restoring the subscription.
 	nc.disconnect_for_testing()!
 
-	// Publishing again should trigger reconnect automatically, restore subscriptions, and succeed
+	// Published while reconnecting: buffered, then sent on the new connection.
 	nc.publish_string(subject, 'second message')!
 
-	// Verify the reconnect callbacks were invoked
-	assert counter.disconnects == 1
-	assert counter.reconnects == 1
-
-	// Verify we can receive the message after reconnect
-	msg2 := nc.next_msg()!
+	msg2 := sub.next_msg(5 * time.second)!
 	assert msg2.text() == 'second message'
 	assert msg2.sid == sub.sid
+
+	// Callbacks run on the dispatch thread: wait for them.
+	deadline := time.now().add(5 * time.second)
+	for (counter.disconnects == 0 || counter.reconnects == 0) && time.now() < deadline {
+		time.sleep(10 * time.millisecond)
+	}
+	assert counter.disconnects == 1
+	assert counter.reconnects == 1
+	assert nc.is_connected()
 }
 
 fn test_integration_jetstream_async_publish() {
@@ -375,4 +381,115 @@ fn test_integration_jetstream_ordered_consumer_flow_control() {
 	assert count == total, 'expected ${total} messages, got ${count}'
 	assert oc.resets() == 0
 	assert sw.elapsed() < 4 * time.second, 'delivery stalled (${sw.elapsed()}): flow control not answered?'
+}
+
+// Needs a server configured with `ping_interval: "1s"` and `ping_max: 2`
+// (NATS_PING_URL). Without a background reader, a client that only publishes
+// never answers the server's PINGs and is disconnected after ~3s.
+fn test_integration_publish_only_client_answers_server_pings() {
+	url := os.getenv('NATS_PING_URL')
+	if !integration_enabled() || url == '' {
+		eprintln('skipping: set ${integration_env}=1 and NATS_PING_URL to enable')
+		return
+	}
+	mut counter := &CallbackCounter{}
+	mut nc := nats.connect_with_options(nats.Options{
+		url:             url
+		allow_reconnect: false
+		on_disconnect:   fn [mut counter] (mut client nats.Client) {
+			counter.disconnects++
+		}
+	})!
+	defer { nc.close() }
+	for _ in 0 .. 40 {
+		nc.publish_string('v.integration.ping', 'x')!
+		time.sleep(100 * time.millisecond)
+	}
+	nc.flush()!
+	assert nc.is_connected()
+	assert counter.disconnects == 0
+}
+
+fn test_integration_concurrent_requests() {
+	if !integration_enabled() {
+		eprintln('skipping integration test; set ${integration_env}=1 to enable')
+		return
+	}
+	subject := 'v.integration.echo.${rand.ulid()}'
+	mut server := nats.connect(integration_url())!
+	sub := server.subscribe(subject)!
+	server.flush()!
+	responder := spawn fn [mut server, sub] () {
+		for {
+			msg := sub.next_msg(5 * time.second) or { return }
+			server.publish(msg.reply, msg.data) or {}
+		}
+	}()
+
+	mut nc := nats.connect(integration_url())!
+	defer { nc.close() }
+	mut threads := []thread int{}
+	for w in 0 .. 8 {
+		threads << spawn fn [mut nc, subject] (w int) int {
+			mut ok := 0
+			for i in 0 .. 50 {
+				body := 'w${w}-${i}'
+				msg := nc.request_string(subject, body, 2 * time.second) or { continue }
+				if msg.text() == body {
+					ok++
+				}
+			}
+			return ok
+		}(w)
+	}
+	mut total := 0
+	for n in threads.wait() {
+		total += n
+	}
+	server.close()
+	responder.wait()
+	assert total == 400
+}
+
+// Needs a TLS server (NATS_TLS_URL). The certificate is not verified.
+fn test_integration_tls_shared_connection() {
+	url := os.getenv('NATS_TLS_URL')
+	if !integration_enabled() || url == '' {
+		eprintln('skipping: set ${integration_env}=1 and NATS_TLS_URL to enable')
+		return
+	}
+	mut nc := nats.connect_with_options(nats.Options{
+		url:        url
+		tls_config: ssl.SSLConnectConfig{
+			validate: false
+		}
+	})!
+	defer { nc.close() }
+	subject := 'v.integration.tls.${rand.ulid()}'
+	sub := nc.subscribe(subject)!
+	nc.flush()!
+
+	// 4 threads publish while the reader receives on the same TLS session
+	mut threads := []thread{}
+	for w in 0 .. 4 {
+		threads << spawn fn [mut nc, subject] (w int) {
+			for i in 0 .. 500 {
+				nc.publish_string(subject, 'w${w}-${i}') or { panic(err) }
+			}
+		}(w)
+	}
+	threads.wait()
+	mut received := 0
+	for received < 2000 {
+		sub.next_msg(5 * time.second) or { break }
+		received++
+	}
+	assert received == 2000
+
+	// request/reply over TLS: no responders answers immediately
+	nc.request_string('v.integration.tls.none.${rand.ulid()}', 'x', 2 * time.second) or {
+		assert err.msg() == nats.err_no_responders
+		return
+	}
+	assert false
 }
